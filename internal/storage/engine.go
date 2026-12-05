@@ -323,7 +323,7 @@ func DefaultSecurityPolicy() model.SecurityPolicy {
 		CCWindowSec:        10,
 		CCThresholdReqs:    120,
 		SYNFloodThreshold:  128,
-		AutoMitigate:       true,
+		AutoMitigate:       false, // Safe default: monitor & alert only until admin configures whitelist & enables auto-ban
 		AutoBanDurationSec: 3600,
 		WAFAutoBanHits:     5,
 		EnableSSHGuard:     true,

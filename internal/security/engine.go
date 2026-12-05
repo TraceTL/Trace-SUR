@@ -135,6 +135,12 @@ func (e *Engine) InspectEntry(ent *model.LogEntry) {
 	sec := settings.Security
 	now := time.Now().Unix()
 
+	// CRITICAL SAFETY: Never trigger real-time CC rate-limit or firewall auto-ban on historical/replayed log lines!
+	isLiveTraffic := ent.Timestamp > 0 && (now-ent.Timestamp) <= 30 && (ent.Timestamp-now) <= 30
+	if !isLiveTraffic {
+		return
+	}
+
 	// 1. Track 5xx spike alerting
 	if ent.Status >= 500 {
 		e.rateMu.Lock()

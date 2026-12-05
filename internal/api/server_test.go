@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -148,7 +149,7 @@ func TestFullTracePanelEndToEnd(t *testing.T) {
 
 	// 7. Verify Passive WAF detects live SQLi & RCE via parser + InspectEntry
 	rule := storage.DefaultFilterRule()
-	sqliLine := `{"ts":1796473100.0,"ip":"45.155.205.77","port":44112,"host":"www.trace-cloud.cn","method":"GET","uri":"/item?id=1%20UNION%20SELECT%20username,password%20FROM%20users","status":403,"bytes":210,"rt":0.01,"ua":"Mozilla/5.0 (compatible; sqlmap/1.8)"}`
+	sqliLine := `{"ts":` + strconv.FormatInt(time.Now().Unix(), 10) + `.0,"ip":"45.155.205.77","port":44112,"host":"www.trace-cloud.cn","method":"GET","uri":"/item?id=1%20UNION%20SELECT%20username,password%20FROM%20users","status":403,"bytes":210,"rt":0.01,"ua":"Mozilla/5.0 (compatible; sqlmap/1.8)"}`
 	if ent, ok := parser.ParseAccessLine("local", "site_demo_portal", "www.trace-cloud.cn", sqliLine, rule, true); ok {
 		sec.InspectEntry(ent)
 	}

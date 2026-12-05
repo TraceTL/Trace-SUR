@@ -71,11 +71,12 @@ func (m *Manager) initChainOrSet() {
 	case "ipset":
 		_ = exec.Command("ipset", "create", "trace_drop", "hash:net", "-exist").Run()
 		_ = exec.Command("ipset", "create", "trace_drop6", "hash:net", "family", "inet6", "-exist").Run()
-		if exec.Command("iptables", "-C", "INPUT", "-m", "set", "--match-set", "trace_drop", "src", "-j", "DROP").Run() != nil {
-			_ = exec.Command("iptables", "-I", "INPUT", "1", "-m", "set", "--match-set", "trace_drop", "src", "-j", "DROP").Run()
+		// Only drop Web ports (80, 443) to prevent accidental SSH / Panel admin lockout
+		if exec.Command("iptables", "-C", "INPUT", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-m", "set", "--match-set", "trace_drop", "src", "-j", "DROP").Run() != nil {
+			_ = exec.Command("iptables", "-I", "INPUT", "1", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-m", "set", "--match-set", "trace_drop", "src", "-j", "DROP").Run()
 		}
-		if exec.Command("ip6tables", "-C", "INPUT", "-m", "set", "--match-set", "trace_drop6", "src", "-j", "DROP").Run() != nil {
-			_ = exec.Command("ip6tables", "-I", "INPUT", "1", "-m", "set", "--match-set", "trace_drop6", "src", "-j", "DROP").Run()
+		if exec.Command("ip6tables", "-C", "INPUT", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-m", "set", "--match-set", "trace_drop6", "src", "-j", "DROP").Run() != nil {
+			_ = exec.Command("ip6tables", "-I", "INPUT", "1", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-m", "set", "--match-set", "trace_drop6", "src", "-j", "DROP").Run()
 		}
 	case "nftables":
 		_ = exec.Command("nft", "add", "table", "inet", "trace_filter").Run()
@@ -84,10 +85,10 @@ func (m *Manager) initChainOrSet() {
 		_ = exec.Command("nft", "add", "chain", "inet", "trace_filter", "input", "{ type filter hook input priority -10; policy accept; }").Run()
 		out, _ := exec.Command("nft", "list", "chain", "inet", "trace_filter", "input").CombinedOutput()
 		if !strings.Contains(string(out), "@trace_drop ") && !strings.Contains(string(out), "@trace_drop\n") {
-			_ = exec.Command("nft", "add", "rule", "inet", "trace_filter", "input", "ip", "saddr", "@trace_drop", "drop").Run()
+			_ = exec.Command("nft", "add", "rule", "inet", "trace_filter", "input", "tcp", "dport", "{ 80, 443 }", "ip", "saddr", "@trace_drop", "drop").Run()
 		}
 		if !strings.Contains(string(out), "@trace_drop6") {
-			_ = exec.Command("nft", "add", "rule", "inet", "trace_filter", "input", "ip6", "saddr", "@trace_drop6", "drop").Run()
+			_ = exec.Command("nft", "add", "rule", "inet", "trace_filter", "input", "tcp", "dport", "{ 80, 443 }", "ip6", "saddr", "@trace_drop6", "drop").Run()
 		}
 	case "iptables":
 		_ = exec.Command("iptables", "-N", "TRACE_DROP").Run()
@@ -289,14 +290,21 @@ func (m *Manager) CleanupAll() {
 	defer m.mu.Unlock()
 	switch m.backend {
 	case "ipset":
+		_ = exec.Command("iptables", "-D", "INPUT", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-m", "set", "--match-set", "trace_drop", "src", "-j", "DROP").Run()
 		_ = exec.Command("iptables", "-D", "INPUT", "-m", "set", "--match-set", "trace_drop", "src", "-j", "DROP").Run()
+		_ = exec.Command("ip6tables", "-D", "INPUT", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-m", "set", "--match-set", "trace_drop6", "src", "-j", "DROP").Run()
+		_ = exec.Command("ip6tables", "-D", "INPUT", "-m", "set", "--match-set", "trace_drop6", "src", "-j", "DROP").Run()
 		_ = exec.Command("ipset", "destroy", "trace_drop").Run()
+		_ = exec.Command("ipset", "destroy", "trace_drop6").Run()
 	case "nftables":
 		_ = exec.Command("nft", "delete", "table", "inet", "trace_filter").Run()
 	case "iptables":
 		_ = exec.Command("iptables", "-D", "INPUT", "-j", "TRACE_DROP").Run()
 		_ = exec.Command("iptables", "-F", "TRACE_DROP").Run()
 		_ = exec.Command("iptables", "-X", "TRACE_DROP").Run()
+		_ = exec.Command("ip6tables", "-D", "INPUT", "-j", "TRACE_DROP").Run()
+		_ = exec.Command("ip6tables", "-F", "TRACE_DROP").Run()
+		_ = exec.Command("ip6tables", "-X", "TRACE_DROP").Run()
 	}
 }
 
