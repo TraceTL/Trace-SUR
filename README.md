@@ -4,20 +4,14 @@
 
 ---
 
-## 🚀 服务器一键安装（私有仓库 `TraceTL/Trace-SUR`）
+## 🚀 服务器一键安装（`TraceTL/Trace-SUR`）
 
-### 方式一：私有 GitHub 一键在线安装（生产推荐）
-请先在 GitHub 生成一个仅限 `TraceTL/Trace-SUR` 仓库 **`Contents: Read-only`** 权限的 Fine-grained Token（`github_pat_xxx`），在 Linux 服务器执行：
-
+### 方式一：一键在线安装（公开仓库免令牌）
 ```bash
-export GITHUB_TOKEN="github_pat_你的只读令牌"
-curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
-  -H "Accept: application/vnd.github.raw" \
-  "https://api.github.com/repos/TraceTL/Trace-SUR/contents/scripts/install.sh" \
-  | sudo -E bash
+curl -fsSL https://raw.githubusercontent.com/TraceTL/Trace-SUR/main/scripts/install.sh | sudo bash
 ```
 
-*(安装脚本已默认绑定 `TraceTL/Trace-SUR`，并将只读更新凭证以 `0600` 权限安全写入 `/opt/trace/data/update.conf`，后续升级无需再次输入令牌。)*
+*(若以后切换回私有仓库，只需在前面加上 `export GITHUB_TOKEN="github_pat_xxx" &&` 即可自动鉴权拉取。)*
 
 ### 方式二：离线安装包上传一键安装
 从 Release 或本地 `dist/` 上传 `trace-linux-amd64.tar.gz`（ARM64 服务器用 `trace-linux-arm64.tar.gz`）后执行：

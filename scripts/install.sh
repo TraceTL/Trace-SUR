@@ -111,14 +111,9 @@ if [[ "$MODE" == "offline" ]]; then
   fi
   cp -f "${SRC_BIN}" "${TMP_DIR}/trace"
 else
-  echo -e "${GREEN}[1/4] 正在通过私有 GitHub 仓库鉴权拉取发行包...${NC}"
+  echo -e "${GREEN}[1/4] 正在从 GitHub 仓库 (${GITHUB_REPO}) 拉取最新发行包...${NC}"
   if [[ -z "${GITHUB_REPO}" ]]; then
-    echo -e "${RED}[错误] 在线私有安装请指定仓库名: --repo 你的用户名/私有仓库名${NC}"
-    exit 1
-  fi
-  if [[ -z "${GITHUB_TOKEN}" ]]; then
-    echo -e "${RED}[错误] 仓库已私有化保护！未检测到 GITHUB_TOKEN，拒绝未授权下载安装。${NC}"
-    echo -e "${YELLOW}用法示例: GITHUB_TOKEN=\"github_pat_xxx\" sudo -E bash install.sh --repo ${GITHUB_REPO}${NC}"
+    echo -e "${RED}[错误] 请指定仓库名: --repo 你的用户名/仓库名${NC}"
     exit 1
   fi
 
@@ -131,14 +126,19 @@ else
   ASSET_NAME="trace-linux-${ARCH}.tar.gz"
   REL_JSON="${TMP_DIR}/release.json"
 
+  AUTH_ARGS=()
+  if [[ -n "${GITHUB_TOKEN}" ]]; then
+    AUTH_ARGS=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+  fi
+
   HTTP_CODE=$(curl -sSL -w "%{http_code}" -o "${REL_JSON}" \
-    -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+    ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
     -H "Accept: application/vnd.github+json" \
     -H "X-GitHub-Api-Version: 2022-11-28" \
     "${REL_API}")
 
   if [[ "${HTTP_CODE}" != "200" ]]; then
-    echo -e "${RED}[错误] 私有 GitHub Release 鉴权失败 (HTTP ${HTTP_CODE})！请检查 GITHUB_TOKEN 权限 (需 Contents: Read-only) 及仓库名 (${GITHUB_REPO})。${NC}"
+    echo -e "${RED}[错误] 获取 GitHub Release 失败 (HTTP ${HTTP_CODE})！请确认仓库 (${GITHUB_REPO}) 已存在对应 Release；若是私有仓库请传入 GITHUB_TOKEN。${NC}"
     exit 1
   fi
 
@@ -154,7 +154,7 @@ else
   ' "${REL_JSON}")
 
   if [[ -z "${ASSET_API_URL}" ]]; then
-    echo -e "${RED}[错误] 未在私有 Release 中找到构建产物: ${ASSET_NAME}${NC}"
+    echo -e "${RED}[错误] 未在 Release 中找到构建产物: ${ASSET_NAME}${NC}"
     exit 1
   fi
 
@@ -162,9 +162,9 @@ else
     ASSET_API_URL="${PROXY_PREFIX%/}/${ASSET_API_URL}"
   fi
 
-  echo -e "${GREEN}      已通过私有令牌鉴权，正在下载 ${ASSET_NAME} ...${NC}"
+  echo -e "${GREEN}      正在下载 ${ASSET_NAME} ...${NC}"
   curl -fSL --progress-bar \
-    -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+    ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
     -H "Accept: application/octet-stream" \
     -o "${TMP_DIR}/${ASSET_NAME}" \
     "${ASSET_API_URL}"
