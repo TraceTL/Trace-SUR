@@ -1,0 +1,73 @@
+name: Build and Publish Private Trace Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag version (e.g. v2.0.0)'
+        required: true
+        default: 'v2.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Private Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: true
+
+      - name: Download Official ip2region.xdb
+        run: |
+          if [ ! -s assets/ip2region.xdb ] || [ $(wc -c < assets/ip2region.xdb) -lt 100000 ]; then
+            curl -fSL https://testingcf.jsdelivr.net/gh/lionsoul2014/ip2region@v2.11.2/data/ip2region.xdb -o assets/ip2region.xdb
+          fi
+
+      - name: Build Google-Style Trace Frontend
+        working-directory: web
+        run: |
+          npm install
+          npm run build
+
+      - name: Cross-Compile Static Linux Binaries (amd64 & arm64)
+        run: |
+          mkdir -p release_out
+          for ARCH in amd64 arm64; do
+            PKG_DIR="release_out/trace-linux-${ARCH}"
+            mkdir -p "${PKG_DIR}"
+            CGO_ENABLED=0 GOOS=linux GOARCH=${ARCH} go build -trimpath -ldflags="-s -w" -o "${PKG_DIR}/trace" ./cmd/trace
+            cp scripts/install.sh "${PKG_DIR}/install.sh"
+            chmod +x "${PKG_DIR}/trace" "${PKG_DIR}/install.sh"
+            tar -czf "release_out/trace-linux-${ARCH}.tar.gz" -C release_out "trace-linux-${ARCH}"
+          done
+          cd release_out && sha256sum trace-linux-*.tar.gz > SHA256SUMS
+
+      - name: Publish to Private GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag_name || github.ref_name }}
+          name: Trace 网站监控与安全分析 ${{ github.event.inputs.tag_name || github.ref_name }}
+          draft: false
+          prerelease: false
+          files: |
+            release_out/trace-linux-amd64.tar.gz
+            release_out/trace-linux-arm64.tar.gz
+            release_out/SHA256SUMS
+            scripts/install.sh

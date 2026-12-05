@@ -1,0 +1,1065 @@
+package api
+
+import (
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/json"
+	"io/fs"
+	"net/http"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"trace-panel/assets"
+	"trace-panel/internal/collector"
+	"trace-panel/internal/firewall"
+	"trace-panel/internal/model"
+	"trace-panel/internal/notify"
+	"trace-panel/internal/report"
+	"trace-panel/internal/security"
+	"trace-panel/internal/snippet"
+	"trace-panel/internal/storage"
+	"trace-panel/internal/updater"
+)
+
+const PanelVersion = "2.0.0"
+
+type Server struct {
+	store     *storage.Engine
+	collector *collector.Manager
+	parser    *collector.Parser
+	fw        *firewall.Manager
+	reporter  *report.Service
+	sec       *security.Engine
+	webhook   *notify.Dispatcher
+	limiter   *loginRateLimiter
+	startedAt time.Time
+}
+
+func NewServer(
+	store *storage.Engine,
+	col *collector.Manager,
+	parser *collector.Parser,
+	fw *firewall.Manager,
+	rep *report.Service,
+	sec *security.Engine,
+	wh *notify.Dispatcher,
+) *Server {
+	return &Server{
+		store:     store,
+		collector: col,
+		parser:    parser,
+		fw:        fw,
+		reporter:  rep,
+		sec:       sec,
+		webhook:   wh,
+		limiter:   newLoginRateLimiter(),
+		startedAt: time.Now(),
+	}
+}
+
+func writeJSON(w http.ResponseWriter, code int, data any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func writeError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]any{"error": msg})
+}
+
+func parseTimeRange(r *http.Request) (startTS, endTS int64) {
+	q := r.URL.Query()
+	now := time.Now()
+	if s, err := strconv.ParseInt(q.Get("start"), 10, 64); err == nil && s > 0 {
+		startTS = s
+	}
+	if e, err := strconv.ParseInt(q.Get("end"), 10, 64); err == nil && e > 0 {
+		endTS = e
+	}
+	if startTS > 0 && endTS >= startTS {
+		return startTS, endTS
+	}
+
+	preset := q.Get("range")
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	switch preset {
+	case "realtime", "1h":
+		return now.Add(-1 * time.Hour).Unix(), now.Unix()
+	case "yesterday":
+		yStart := todayStart.AddDate(0, 0, -1)
+		return yStart.Unix(), todayStart.Add(-time.Second).Unix()
+	case "7d":
+		return todayStart.AddDate(0, 0, -6).Unix(), now.Unix()
+	case "30d":
+		return todayStart.AddDate(0, 0, -29).Unix(), now.Unix()
+	default:
+		return todayStart.Unix(), now.Unix()
+	}
+}
+
+func (s *Server) currentAuthUser(r *http.Request) (string, bool) {
+	settings := s.store.GetSettings()
+	var token string
+	if authHdr := r.Header.Get("Authorization"); strings.HasPrefix(authHdr, "Bearer ") {
+		token = strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
+	}
+	if token == "" {
+		if c, err := r.Cookie("trace_token"); err == nil {
+			token = c.Value
+		} else if c2, err2 := r.Cookie("tl_token"); err2 == nil {
+			token = c2.Value
+		}
+	}
+	if token == "" {
+		return "", false
+	}
+	user, err := verifyJWT(token, settings.JWTSecret)
+	if err != nil {
+		return "", false
+	}
+	return user, true
+}
+
+func (s *Server) hasEntranceAccess(r *http.Request) bool {
+	settings := s.store.GetSettings()
+	ent := strings.TrimSpace(settings.SecurityEntrance)
+	if ent == "" || ent == "/" {
+		return true
+	}
+	if _, ok := s.currentAuthUser(r); ok {
+		return true
+	}
+	expected := computeEntranceToken(ent, settings.JWTSecret)
+	if c, err := r.Cookie("trace_entrance"); err == nil && c.Value == expected {
+		return true
+	}
+	if c, err := r.Cookie("tl_entrance"); err == nil && c.Value == expected {
+		return true
+	}
+	return false
+}
+
+func (s *Server) authRequired(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := s.currentAuthUser(r); !ok {
+			writeError(w, http.StatusUnauthorized, "登录会话已失效，请重新登录")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// Public & Auth endpoints
+	mux.HandleFunc("GET /api/v1/public/bootstrap", s.handleBootstrap)
+	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	mux.HandleFunc("POST /api/v1/auth/password", s.authRequired(s.handleChangePassword))
+
+	// Remote Multi-Node Agent Ingest endpoint
+	mux.HandleFunc("POST /api/v1/agent/ingest", s.handleAgentIngest)
+
+	// Core Monitoring Analytics
+	mux.HandleFunc("GET /api/v1/overview", s.authRequired(s.handleOverview))
+	mux.HandleFunc("GET /api/v1/sites", s.authRequired(s.handleListSites))
+	mux.HandleFunc("POST /api/v1/sites", s.authRequired(s.handleCreateSite))
+	mux.HandleFunc("PUT /api/v1/sites/{id}", s.authRequired(s.handleUpdateSite))
+	mux.HandleFunc("DELETE /api/v1/sites/{id}", s.authRequired(s.handleDeleteSite))
+	mux.HandleFunc("POST /api/v1/sites/scan", s.authRequired(s.handleScanNginxSites))
+	mux.HandleFunc("POST /api/v1/sites/sync-filter", s.authRequired(s.handleSyncGlobalFilter))
+
+	mux.HandleFunc("GET /api/v1/spiders", s.authRequired(s.handleSpiders))
+	mux.HandleFunc("GET /api/v1/clients", s.authRequired(s.handleClients))
+	mux.HandleFunc("GET /api/v1/ips", s.authRequired(s.handleIPs))
+	mux.HandleFunc("GET /api/v1/uris", s.authRequired(s.handleURIs))
+	mux.HandleFunc("GET /api/v1/logs", s.authRequired(s.handleQueryLogs))
+	mux.HandleFunc("GET /api/v1/logs/export.csv", s.authRequired(s.handleExportLogsCSV))
+	mux.HandleFunc("GET /api/v1/errors", s.authRequired(s.handleErrors))
+	mux.HandleFunc("GET /api/v1/snippets", s.authRequired(s.handleSnippets))
+
+	// Security Center: CC/DDoS, Attack Geo Flylines, Passive WAF, SSL & SSH Guard
+	mux.HandleFunc("GET /api/v1/security/posture", s.authRequired(s.handleSecurityPosture))
+	mux.HandleFunc("GET /api/v1/security/events", s.authRequired(s.handleSecurityEvents))
+	mux.HandleFunc("POST /api/v1/security/drill", s.authRequired(s.handleSecurityDrill))
+	mux.HandleFunc("GET /api/v1/security/ssl", s.authRequired(s.handleGetSSLStatus))
+	mux.HandleFunc("POST /api/v1/security/ssl/scan", s.authRequired(s.handleRunSSLScan))
+
+	// Firewall IP Blocker
+	mux.HandleFunc("GET /api/v1/firewall/blocks", s.authRequired(s.handleListBlocks))
+	mux.HandleFunc("POST /api/v1/firewall/blocks", s.authRequired(s.handleAddBlock))
+	mux.HandleFunc("DELETE /api/v1/firewall/blocks", s.authRequired(s.handleRemoveBlock))
+
+	// Weekly/Monthly Reports & PDF/Email
+	mux.HandleFunc("GET /api/v1/reports", s.authRequired(s.handleListReports))
+	mux.HandleFunc("POST /api/v1/reports/generate", s.authRequired(s.handleGenerateReport))
+	mux.HandleFunc("GET /api/v1/reports/{id}/print", s.authRequired(s.handlePrintReport))
+	mux.HandleFunc("POST /api/v1/reports/{id}/email", s.authRequired(s.handleEmailReport))
+	mux.HandleFunc("DELETE /api/v1/reports/{id}", s.authRequired(s.handleDeleteReport))
+
+	// System, Settings, Webhook & Storage
+	mux.HandleFunc("GET /api/v1/settings", s.authRequired(s.handleGetSettings))
+	mux.HandleFunc("PUT /api/v1/settings", s.authRequired(s.handleUpdateSettings))
+	mux.HandleFunc("POST /api/v1/settings/smtp-test", s.authRequired(s.handleTestSMTP))
+	mux.HandleFunc("POST /api/v1/settings/webhook-test", s.authRequired(s.handleTestWebhook))
+	mux.HandleFunc("GET /api/v1/system/status", s.authRequired(s.handleSystemStatus))
+	mux.HandleFunc("GET /api/v1/system/update/check", s.authRequired(s.handleCheckUpdate))
+	mux.HandleFunc("POST /api/v1/system/update/apply", s.authRequired(s.handleApplyUpdate))
+	mux.HandleFunc("POST /api/v1/storage/cleanup", s.authRequired(s.handleStorageCleanup))
+	mux.HandleFunc("POST /api/v1/demo/seed", s.authRequired(s.handleSeedDemo))
+	mux.HandleFunc("DELETE /api/v1/demo/clear", s.authRequired(s.handleClearDemo))
+
+	subFS, _ := fs.Sub(assets.WebFS, "dist")
+	fileServer := http.FileServer(http.FS(subFS))
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		settings := s.store.GetSettings()
+		ent := strings.TrimSpace(settings.SecurityEntrance)
+
+		if ent != "" && ent != "/" && (r.URL.Path == ent || r.URL.Path == ent+"/") {
+			tok := computeEntranceToken(ent, settings.JWTSecret)
+			http.SetCookie(w, &http.Cookie{
+				Name:     "trace_entrance",
+				Value:    tok,
+				Path:     "/",
+				HttpOnly: true,
+				SameSite: http.SameSiteLaxMode,
+				MaxAge:   86400 * 30,
+			})
+			http.Redirect(w, r, "/", http.StatusFound)
+			return
+		}
+
+		if !strings.HasPrefix(r.URL.Path, "/assets/") && !s.hasEntranceAccess(r) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>404 Not Found</title>
+<style>body{font-family:'Google Sans',-apple-system,sans-serif;background:#F8F9FA;color:#202124;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
+.box{background:#fff;border:1px solid #DADCE0;border-radius:16px;padding:36px 44px;max-width:440px;text-align:center}
+.code{font-size:13px;font-weight:600;color:#1A73E8;background:#E8F0FE;display:inline-block;padding:4px 12px;border-radius:999px;margin-bottom:14px}
+h2{margin:0 0 10px;font-size:20px;font-weight:600}p{margin:0;color:#5F6368;font-size:14px;line-height:1.6}
+code{background:#F1F3F4;padding:2px 6px;border-radius:4px;color:#202124}</style></head>
+<body><div class="box"><div class="code">Trace 安全入口保护已开启</div><h2>请使用完整的安全入口地址访问</h2>
+<p>当前面板已启用安全入口校验。如遗忘入口路径，请在服务器 SSH 终端执行 <code>trace</code> 命令查看。</p></div></body></html>`))
+			return
+		}
+
+		cleanPath := strings.TrimPrefix(r.URL.Path, "/")
+		if cleanPath != "" {
+			if f, err := subFS.Open(cleanPath); err == nil {
+				_ = f.Close()
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+		}
+		indexBytes, err := fs.ReadFile(subFS, "index.html")
+		if err != nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(indexBytes)
+	})
+
+	return mux
+}
+
+// ==================== Handlers ====================
+
+func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
+	settings := s.store.GetSettings()
+	user, ok := s.currentAuthUser(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"brand_name":      "Trace",
+		"version":         PanelVersion,
+		"authenticated":   ok,
+		"username":        user,
+		"entrance_passed": s.hasEntranceAccess(r),
+		"auto_refresh":    settings.GlobalFilter.AutoRefreshSec,
+	})
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.hasEntranceAccess(r) {
+		writeError(w, http.StatusForbidden, "请先通过安全入口路径访问面板")
+		return
+	}
+	clientIP := getRequestClientIP(r)
+	if allowed, waitSec := s.limiter.checkAllowed(clientIP); !allowed {
+		writeError(w, http.StatusTooManyRequests, "密码错误次数过多，请 "+strconv.FormatInt(waitSec, 10)+" 秒后再试")
+		return
+	}
+
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "无效的请求格式")
+		return
+	}
+
+	settings := s.store.GetSettings()
+	if strings.TrimSpace(req.Username) != settings.AdminUser || storage.HashPassword(req.Password) != settings.PasswordHash {
+		s.limiter.recordFail(clientIP)
+		writeError(w, http.StatusUnauthorized, "账号或密码错误")
+		return
+	}
+
+	s.limiter.reset(clientIP)
+	token := signJWT(settings.AdminUser, settings.JWTSecret, 7*24*time.Hour)
+	http.SetCookie(w, &http.Cookie{
+		Name:     "trace_token",
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   7 * 86400,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":    token,
+		"username": settings.AdminUser,
+	})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, _ *http.Request) {
+	for _, name := range []string{"trace_token", "tl_token"} {
+		http.SetCookie(w, &http.Cookie{
+			Name:     name,
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			MaxAge:   -1,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		OldPassword string `json:"old_password"`
+		NewUsername string `json:"new_username"`
+		NewPassword string `json:"new_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	settings := s.store.GetSettings()
+	if storage.HashPassword(req.OldPassword) != settings.PasswordHash {
+		writeError(w, http.StatusBadRequest, "当前原密码不正确")
+		return
+	}
+	if len(req.NewPassword) < 6 {
+		writeError(w, http.StatusBadRequest, "新密码长度不能少于 6 位")
+		return
+	}
+	if strings.TrimSpace(req.NewUsername) != "" {
+		settings.AdminUser = strings.TrimSpace(req.NewUsername)
+	}
+	settings.PasswordHash = storage.HashPassword(req.NewPassword)
+	settings.JWTSecret = storage.RandomHex(32)
+	if err := s.store.SaveSettings(settings); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAgentIngest(w http.ResponseWriter, r *http.Request) {
+	token := r.Header.Get("X-Trace-Agent-Token")
+	if token == "" {
+		token = r.Header.Get("X-TL-Agent-Token")
+	}
+	if token == "" || token != s.store.GetSettings().AgentToken {
+		writeError(w, http.StatusUnauthorized, "invalid agent token")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
+	var entries []model.LogEntry
+	if err := json.NewDecoder(r.Body).Decode(&entries); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	for i := range entries {
+		ent := entries[i]
+		if ent.NodeID == "" {
+			ent.NodeID = "remote_node"
+		}
+		if s.sec != nil {
+			s.sec.InspectEntry(&ent)
+		}
+		s.store.Ingest(&ent)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"accepted": len(entries)})
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	startTS, endTS := parseTimeRange(r)
+	ov, err := s.store.GetOverview(q.Get("node_id"), q.Get("site_id"), startTS, endTS, q.Get("compare") != "false")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ov)
+}
+
+func (s *Server) handleListSites(w http.ResponseWriter, r *http.Request) {
+	startTS, endTS := parseTimeRange(r)
+	sites, err := s.store.ListSitesWithStats(r.URL.Query().Get("node_id"), startTS, endTS)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if sites == nil {
+		sites = []model.Site{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": sites})
+}
+
+func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
+	var site model.Site
+	if err := json.NewDecoder(r.Body).Decode(&site); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	site.Name = strings.TrimSpace(site.Name)
+	site.AccessLogPath = strings.TrimSpace(site.AccessLogPath)
+	if site.Name == "" || site.AccessLogPath == "" {
+		writeError(w, http.StatusBadRequest, "站点名称与 access.log 日志路径不能为空")
+		return
+	}
+	if len(site.Domains) == 0 {
+		site.Domains = []string{site.Name}
+	}
+	sum := sha1.Sum([]byte("manual:" + site.Name + ":" + site.AccessLogPath))
+	site.ID = "site_" + hex.EncodeToString(sum[:6])
+	site.NodeID = "local"
+	site.Source = "manual"
+	site.Enabled = true
+	if err := s.store.SaveSite(site); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.collector.SyncSites()
+	writeJSON(w, http.StatusOK, site)
+}
+
+func (s *Server) handleUpdateSite(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, ok := s.store.GetSite(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "站点不存在")
+		return
+	}
+	var patch model.Site
+	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	existing.Name = strings.TrimSpace(patch.Name)
+	existing.Domains = patch.Domains
+	existing.AccessLogPath = strings.TrimSpace(patch.AccessLogPath)
+	existing.ErrorLogPath = strings.TrimSpace(patch.ErrorLogPath)
+	existing.Enabled = patch.Enabled
+	existing.UseCustomFilter = patch.UseCustomFilter
+	existing.CustomFilter = patch.CustomFilter
+	if err := s.store.SaveSite(*existing); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.collector.SyncSites()
+	writeJSON(w, http.StatusOK, existing)
+}
+
+func (s *Server) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	purge := r.URL.Query().Get("purge") == "true"
+	if err := s.store.DeleteSite(id, purge); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.collector.SyncSites()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleScanNginxSites(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ExtraDir string `json:"extra_dir"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	var extra []string
+	if strings.TrimSpace(body.ExtraDir) != "" {
+		extra = append(extra, strings.TrimSpace(body.ExtraDir))
+	}
+
+	discovered := collector.ScanNginxSites(extra...)
+	existing, _ := s.store.ListSites()
+	existMap := make(map[string]bool)
+	for _, es := range existing {
+		existMap[es.ID] = true
+		existMap[es.AccessLogPath] = true
+	}
+
+	added := 0
+	for _, ds := range discovered {
+		if !existMap[ds.ID] && !existMap[ds.AccessLogPath] {
+			if err := s.store.SaveSite(ds); err == nil {
+				added++
+			}
+		}
+	}
+	s.collector.SyncSites()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"scanned": len(discovered),
+		"added":   added,
+	})
+}
+
+func (s *Server) handleSyncGlobalFilter(w http.ResponseWriter, _ *http.Request) {
+	if err := s.store.SyncGlobalFilterToAllSites(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.collector.SyncSites()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSpiders(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	startTS, endTS := parseTimeRange(r)
+	list, series, buckets := s.store.GetSpiderStats(q.Get("node_id"), q.Get("site_id"), startTS, endTS)
+	if list == nil {
+		list = []model.SpiderStat{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":   list,
+		"series":  series,
+		"buckets": buckets,
+	})
+}
+
+func (s *Server) handleClients(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	startTS, endTS := parseTimeRange(r)
+	writeJSON(w, http.StatusOK, s.store.GetClientStats(q.Get("node_id"), q.Get("site_id"), startTS, endTS))
+}
+
+func (s *Server) handleIPs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	startTS, endTS := parseTimeRange(r)
+	nodeID := q.Get("node_id")
+	siteID := q.Get("site_id")
+	limit, _ := strconv.Atoi(q.Get("limit"))
+
+	ips := s.store.GetTopIPs(nodeID, siteID, startTS, endTS, q.Get("sort"), q.Get("search"), limit)
+	provinces := s.store.GetGeoStats(nodeID, siteID, startTS, endTS, "province", 34)
+	countries := s.store.GetGeoStats(nodeID, siteID, startTS, endTS, "country", 20)
+	isps := s.store.GetGeoStats(nodeID, siteID, startTS, endTS, "isp", 12)
+	if ips == nil {
+		ips = []model.IPStat{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":     ips,
+		"provinces": provinces,
+		"countries": countries,
+		"isps":      isps,
+	})
+}
+
+func (s *Server) handleURIs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	startTS, endTS := parseTimeRange(r)
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	items := s.store.GetTopURIs(q.Get("node_id"), q.Get("site_id"), startTS, endTS, q.Get("sort"), q.Get("search"), limit)
+	if items == nil {
+		items = []model.URIStat{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func parseLogQueryFromRequest(r *http.Request) model.LogQueryFilter {
+	q := r.URL.Query()
+	startTS, endTS := parseTimeRange(r)
+	page, _ := strconv.Atoi(q.Get("page"))
+	if page <= 0 {
+		page = 1
+	}
+	pageSize, _ := strconv.Atoi(q.Get("page_size"))
+	if pageSize <= 0 || pageSize > 200 {
+		pageSize = 50
+	}
+	minLat, _ := strconv.ParseFloat(q.Get("min_latency"), 64)
+	return model.LogQueryFilter{
+		NodeID:       q.Get("node_id"),
+		SiteID:       q.Get("site_id"),
+		StartTime:    startTS,
+		EndTime:      endTS,
+		IP:           strings.TrimSpace(q.Get("ip")),
+		Method:       strings.TrimSpace(q.Get("method")),
+		Status:       strings.TrimSpace(q.Get("status")),
+		URIKeyword:   strings.TrimSpace(q.Get("uri")),
+		Domain:       strings.TrimSpace(q.Get("domain")),
+		Spider:       strings.TrimSpace(q.Get("spider")),
+		UAKeyword:    strings.TrimSpace(q.Get("ua")),
+		Referer:      strings.TrimSpace(q.Get("referer")),
+		MinLatencyMs: minLat,
+		OnlyPostBody: q.Get("only_post") == "true",
+		Page:         page,
+		PageSize:     pageSize,
+	}
+}
+
+func (s *Server) handleQueryLogs(w http.ResponseWriter, r *http.Request) {
+	f := parseLogQueryFromRequest(r)
+	items, total, err := s.store.QueryRawLogs(f)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":     items,
+		"total":     total,
+		"page":      f.Page,
+		"page_size": f.PageSize,
+	})
+}
+
+func (s *Server) handleExportLogsCSV(w http.ResponseWriter, r *http.Request) {
+	f := parseLogQueryFromRequest(r)
+	filename := "trace_logs_" + time.Now().Format("20060102_150405") + ".csv"
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	_ = s.store.ExportLogsCSV(w, f, 50000)
+}
+
+func (s *Server) handleErrors(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	startTS, endTS := parseTimeRange(r)
+	nodeID := q.Get("node_id")
+	siteID := q.Get("site_id")
+
+	ov, _ := s.store.GetOverview(nodeID, siteID, startTS, endTS, false)
+	topErrURIs := s.store.GetTopURIs(nodeID, siteID, startTS, endTS, "errors", "", 30)
+	topErrIPs := s.store.GetTopIPs(nodeID, siteID, startTS, endTS, "errors", "", 30)
+
+	var errLogPath string
+	if siteID != "" && siteID != "all" {
+		if st, ok := s.store.GetSite(siteID); ok {
+			errLogPath = st.ErrorLogPath
+		}
+	} else if sites, err := s.store.ListSites(); err == nil {
+		for _, st := range sites {
+			if st.ErrorLogPath != "" {
+				errLogPath = st.ErrorLogPath
+				break
+			}
+		}
+	}
+	errLines, _ := collector.ReadRecentErrorLogs(errLogPath, q.Get("level"), q.Get("keyword"), 150)
+
+	var trend []model.TrendPoint
+	var e4, e5 int64
+	if ov != nil {
+		trend = ov.Trend
+		e4 = ov.Error4xx
+		e5 = ov.Error5xx
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"error_4xx":      e4,
+		"error_5xx":      e5,
+		"trend":          trend,
+		"top_error_uris": topErrURIs,
+		"top_error_ips":  topErrIPs,
+		"nginx_errors":   errLines,
+		"error_log_path": errLogPath,
+	})
+}
+
+func (s *Server) handleSnippets(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	logPath := q.Get("log_path")
+	if siteID := q.Get("site_id"); siteID != "" && siteID != "all" {
+		if st, ok := s.store.GetSite(siteID); ok && st.AccessLogPath != "" {
+			logPath = st.AccessLogPath
+		}
+	}
+	cfg := s.store.GetSettings().GlobalFilter
+	postMode := q.Get("post_mode")
+	if postMode == "" {
+		postMode = cfg.PostBodyMode
+	}
+	writeJSON(w, http.StatusOK, snippet.GenerateSnippets(logPath, postMode, cfg.PostBodyMaxBytes))
+}
+
+// ==================== Security Center Handlers ====================
+
+func (s *Server) handleSecurityPosture(w http.ResponseWriter, r *http.Request) {
+	startTS, endTS := parseTimeRange(r)
+	siteID := r.URL.Query().Get("site_id")
+	posture := s.store.GetAttackPosture(siteID, startTS, endTS)
+	if s.sec != nil {
+		posture["network"] = s.sec.GetNetworkTelemetry()
+	}
+	qps, bps := s.store.GetRealtimeRate(siteID)
+	posture["realtime_qps"] = qps
+	posture["realtime_bps"] = bps
+	posture["policy"] = s.store.GetSettings().Security
+	writeJSON(w, http.StatusOK, posture)
+}
+
+func (s *Server) handleSecurityEvents(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	startTS, endTS := parseTimeRange(r)
+	page, _ := strconv.Atoi(q.Get("page"))
+	pageSize, _ := strconv.Atoi(q.Get("page_size"))
+	items, total, err := s.store.ListSecurityEvents(
+		q.Get("site_id"), q.Get("category"), q.Get("severity"), strings.TrimSpace(q.Get("ip")),
+		startTS, endTS, page, pageSize,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": items,
+		"total": total,
+	})
+}
+
+func (s *Server) handleSecurityDrill(w http.ResponseWriter, _ *http.Request) {
+	if s.sec == nil {
+		writeError(w, http.StatusInternalServerError, "安全引擎未初始化")
+		return
+	}
+	count := s.sec.SimulateAttackDrill()
+	writeJSON(w, http.StatusOK, map[string]any{"injected_vectors": count})
+}
+
+func (s *Server) handleGetSSLStatus(w http.ResponseWriter, _ *http.Request) {
+	var items []model.SSLCertStatus
+	if s.sec != nil {
+		items = s.sec.GetSSLCertStatuses()
+	}
+	if items == nil {
+		items = []model.SSLCertStatus{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleRunSSLScan(w http.ResponseWriter, _ *http.Request) {
+	var items []model.SSLCertStatus
+	if s.sec != nil {
+		items = s.sec.RunSSLInspection()
+	}
+	if items == nil {
+		items = []model.SSLCertStatus{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleListBlocks(w http.ResponseWriter, _ *http.Request) {
+	items, err := s.store.ListBlockedIPs()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"backend": s.fw.Backend(),
+		"items":   items,
+	})
+}
+
+func (s *Server) handleAddBlock(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IP          string `json:"ip"`
+		Reason      string `json:"reason"`
+		SiteID      string `json:"site_id"`
+		DurationSec int64  `json:"duration_sec"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数格式错误")
+		return
+	}
+	adminIP := getRequestClientIP(r)
+	rec, err := s.fw.BlockIP(req.IP, req.Reason, req.SiteID, adminIP, req.DurationSec)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleRemoveBlock(w http.ResponseWriter, r *http.Request) {
+	ip := r.URL.Query().Get("ip")
+	if ip == "" {
+		writeError(w, http.StatusBadRequest, "缺少 ip 参数")
+		return
+	}
+	if err := s.fw.UnblockIP(ip); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListReports(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	items, err := s.store.ListReports(q.Get("period_type"), q.Get("site_id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleGenerateReport(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PeriodType string `json:"period_type"`
+		SiteID     string `json:"site_id"`
+		StartTime  int64  `json:"start_time"`
+		EndTime    int64  `json:"end_time"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	now := time.Now()
+	if req.EndTime <= 0 {
+		req.EndTime = now.Unix()
+	}
+	if req.StartTime <= 0 {
+		if req.PeriodType == "monthly" {
+			req.StartTime = now.AddDate(0, 0, -30).Unix()
+		} else {
+			req.PeriodType = "weekly"
+			req.StartTime = now.AddDate(0, 0, -7).Unix()
+		}
+	}
+	rec, err := s.reporter.GenerateReport(req.PeriodType, req.SiteID, req.StartTime, req.EndTime)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handlePrintReport(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rec, ok := s.store.GetReport(id)
+	if !ok {
+		http.Error(w, "报告不存在", http.StatusNotFound)
+		return
+	}
+	autoPrint := r.URL.Query().Get("pdf") == "1"
+	htmlOut := s.reporter.RenderPrintableHTML(rec, autoPrint)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(htmlOut))
+}
+
+func (s *Server) handleEmailReport(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.reporter.SendReportEmail(id); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDeleteReport(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.store.DeleteReport(id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
+	cfg := s.store.GetSettings()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"settings":    cfg,
+		"agent_token": cfg.AgentToken,
+		"storage":     s.store.GetStorageMetrics(),
+	})
+}
+
+func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	var incoming model.PanelSettings
+	if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
+		writeError(w, http.StatusBadRequest, "配置参数格式有误")
+		return
+	}
+	cur := s.store.GetSettings()
+	cur.BrandName = "Trace"
+	cur.GlobalFilter = incoming.GlobalFilter
+	cur.WhitelistIPs = incoming.WhitelistIPs
+	cur.TrustedCDN = incoming.TrustedCDN
+	cur.SMTP = incoming.SMTP
+	cur.Security = incoming.Security
+	cur.Webhook = incoming.Webhook
+	if incoming.Update.Repo != "" || incoming.Update.Token != "" || incoming.Update.Proxy != "" {
+		cur.Update = incoming.Update
+	}
+	if cur.Update.Repo == "" {
+		cur.Update.Repo = updater.DefaultRepo
+	}
+	if cur.Security.DefendedRegion == "" {
+		cur.Security.DefendedRegion = "北京"
+	}
+	if incoming.Port >= 80 && incoming.Port <= 65535 {
+		cur.Port = incoming.Port
+	}
+	ent := strings.TrimSpace(incoming.SecurityEntrance)
+	if ent != "" && ent != "/" && !strings.HasPrefix(ent, "/") {
+		ent = "/" + ent
+	}
+	if ent == "/" {
+		ent = ""
+	}
+	cur.SecurityEntrance = ent
+	cur.EnableHTTPS = incoming.EnableHTTPS
+	cur.TLSCertFile = strings.TrimSpace(incoming.TLSCertFile)
+	cur.TLSKeyFile = strings.TrimSpace(incoming.TLSKeyFile)
+
+	if err := s.store.SaveSettings(cur); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if cur.SecurityEntrance != "" {
+		http.SetCookie(w, &http.Cookie{
+			Name:     "trace_entrance",
+			Value:    computeEntranceToken(cur.SecurityEntrance, cur.JWTSecret),
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   86400 * 30,
+		})
+	}
+	s.collector.SyncSites()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": cur})
+}
+
+func (s *Server) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
+	var cfg model.SMTPConfig
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeError(w, http.StatusBadRequest, "SMTP 参数无效")
+		return
+	}
+	htmlBody := `<div style="font-family:'Google Sans',sans-serif;padding:24px;border:1px solid #DADCE0;border-radius:12px;max-width:520px;">
+		<h2 style="color:#1A73E8;margin-top:0;">Trace 网站监控与安全分析 — 邮件连通性测试成功</h2>
+		<p style="color:#5F6368;font-size:14px;">当你收到这封邮件时，说明 SMTP 服务器配置正确，Trace 将按计划为你投递每周与每月运营安全报表。</p>
+	</div>`
+	if err := report.SendHTMLEmail(cfg, "[Trace] SMTP 测试邮件", htmlBody); err != nil {
+		writeError(w, http.StatusBadRequest, "发送失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
+	var cfg model.WebhookConfig
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeError(w, http.StatusBadRequest, "Webhook 参数无效")
+		return
+	}
+	err := s.webhook.DispatchAll(
+		cfg,
+		"Trace 安全告警通道连通性测试",
+		"- **当前状态**: 机器人推送连接正常\n- **覆盖告警**: CC/DDoS 洪泛、Web 漏洞扫描、5xx 激增、SSL 到期预警、SSH 暴力破解",
+	)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "发送失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSystemStatus(w http.ResponseWriter, _ *http.Request) {
+	hostname, _ := os.Hostname()
+	env := snippet.DetectNginxEnv()
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":          PanelVersion,
+		"hostname":         hostname,
+		"os":               runtime.GOOS,
+		"arch":             runtime.GOARCH,
+		"uptime_sec":       int64(time.Since(s.startedAt).Seconds()),
+		"goroutines":       runtime.NumGoroutine(),
+		"memory_alloc_mb":  float64(mem.Alloc) / 1024 / 1024,
+		"firewall_backend": s.fw.Backend(),
+		"nginx_env":        env,
+		"storage":          s.store.GetStorageMetrics(),
+	})
+}
+
+func (s *Server) handleCheckUpdate(w http.ResponseWriter, _ *http.Request) {
+	cfg := s.store.GetSettings().Update
+	repo, token, _ := updater.ResolveCredentials(s.store.DataDir(), cfg.Repo, cfg.Token, cfg.Proxy)
+	info, err := updater.CheckLatest(repo, token, PanelVersion)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleApplyUpdate(w http.ResponseWriter, _ *http.Request) {
+	cfg := s.store.GetSettings().Update
+	repo, token, proxy := updater.ResolveCredentials(s.store.DataDir(), cfg.Repo, cfg.Token, cfg.Proxy)
+	info, err := updater.ApplySelfUpdate(repo, token, proxy, PanelVersion)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"version": info.LatestVersion,
+		"message": "新版本已替换完成，服务将在 2 秒后自动平滑重启",
+	})
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		_ = exec.Command("systemctl", "restart", "trace-panel").Run()
+	}()
+}
+
+func (s *Server) handleStorageCleanup(w http.ResponseWriter, _ *http.Request) {
+	removed := s.store.EnforceRetentionAndDiskGuard()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"removed_shards": removed,
+		"storage":        s.store.GetStorageMetrics(),
+	})
+}
+
+func (s *Server) handleSeedDemo(w http.ResponseWriter, _ *http.Request) {
+	if err := SeedDemoData(s.store, s.parser); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.sec != nil {
+		s.sec.SimulateAttackDrill()
+	}
+	time.Sleep(1800 * time.Millisecond)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleClearDemo(w http.ResponseWriter, _ *http.Request) {
+	sites, _ := s.store.ListSites()
+	removed := 0
+	for _, st := range sites {
+		if st.Source == "demo" {
+			_ = s.store.DeleteSite(st.ID, true)
+			removed++
+		}
+	}
+	s.collector.SyncSites()
+	writeJSON(w, http.StatusOK, map[string]any{"removed": removed})
+}

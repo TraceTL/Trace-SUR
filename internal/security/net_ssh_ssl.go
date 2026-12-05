@@ -1,0 +1,488 @@
+package security
+
+import (
+	"bufio"
+	"crypto/tls"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"trace-panel/internal/model"
+)
+
+func (e *Engine) GetNetworkTelemetry() model.NetworkTelemetry {
+	e.netMu.RLock()
+	defer e.netMu.RUnlock()
+	out := e.latestNet
+	out.RecentNetPoints = append([]model.NetHistoryPoint{}, e.netHistory...)
+	return out
+}
+
+func (e *Engine) GetSSLCertStatuses() []model.SSLCertStatus {
+	e.sslMu.RLock()
+	defer e.sslMu.RUnlock()
+	if e.sslCache == nil {
+		return []model.SSLCertStatus{}
+	}
+	return append([]model.SSLCertStatus{}, e.sslCache...)
+}
+
+func (e *Engine) networkAndSSHLoop() {
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+
+	var prevRxBytes, prevTxBytes uint64
+	var prevRxPkts, prevTxPkts uint64
+	var prevSample time.Time
+
+	if runtime.GOOS == "linux" {
+		go e.watchSSHAuthLog()
+	}
+
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case now := <-ticker.C:
+			settings := e.store.GetSettings()
+			sec := settings.Security
+
+			// Compute active CC hosts & peak IP count from sliding window
+			winSec := int64(sec.CCWindowSec)
+			if winSec <= 0 {
+				winSec = 10
+			}
+			curWin := now.Unix() / winSec
+			activeCC := 0
+			peakIPCount := 0
+
+			e.rateMu.Lock()
+			for _, slot := range e.ipRates {
+				if slot.windowID == curWin {
+					if slot.count > peakIPCount {
+						peakIPCount = slot.count
+					}
+					if sec.CCThresholdReqs > 0 && slot.count >= sec.CCThresholdReqs {
+						activeCC++
+					}
+				}
+			}
+			e.rateMu.Unlock()
+
+			var rxMbps, txMbps float64
+			var rxPPS, txPPS int64
+			var synRecv, est, tw int
+			var topSynIPs []string
+
+			if runtime.GOOS == "linux" {
+				curRxB, curTxB, curRxP, curTxP := readLinuxProcNetDev()
+				if !prevSample.IsZero() {
+					dt := now.Sub(prevSample).Seconds()
+					if dt > 0 && curRxB >= prevRxBytes && curTxB >= prevTxBytes {
+						rxMbps = float64(curRxB-prevRxBytes) * 8.0 / dt / 1e6
+						txMbps = float64(curTxB-prevTxBytes) * 8.0 / dt / 1e6
+						rxPPS = int64(float64(curRxP-prevRxPkts) / dt)
+						txPPS = int64(float64(curTxP-prevTxPkts) / dt)
+					}
+				}
+				prevRxBytes, prevTxBytes = curRxB, curTxB
+				prevRxPkts, prevTxPkts = curRxP, curTxP
+				prevSample = now
+
+				synRecv, est, tw, topSynIPs = readLinuxTCPStates()
+			} else {
+				// On non-Linux dev hosts, derive live bandwidth estimate from HTTP traffic ring
+				_, bps := e.store.GetRealtimeRate("all")
+				txMbps = (bps * 8.0) / 1e6
+				rxMbps = txMbps * 0.25
+			}
+
+			underSyn := sec.SYNFloodThreshold > 0 && synRecv >= sec.SYNFloodThreshold
+			if underSyn && len(topSynIPs) > 0 {
+				topIP := topSynIPs[0]
+				geo := e.locator.Lookup(topIP)
+				banned := false
+				if sec.AutoMitigate {
+					if _, err := e.fw.BlockIP(topIP, fmt.Sprintf("自动防御: SYN Flood 半连接积压 (%d)", synRecv), "host", "", sec.AutoBanDurationSec); err == nil {
+						banned = true
+					}
+				}
+				_ = e.store.RecordSecurityEvent(model.SecurityEvent{
+					Timestamp:      now.Unix(),
+					NodeID:         "local",
+					SiteID:         "host",
+					SiteName:       "宿主机网络层",
+					Category:       "ddos_net",
+					Severity:       "critical",
+					AttackLabel:    "TCP SYN 半连接洪泛 (DDoS)",
+					SourceIP:       topIP,
+					Country:        geo.Country,
+					Province:       geo.Province,
+					City:           geo.City,
+					ISP:            geo.ISP,
+					Method:         "SYN",
+					TargetURI:      "kernel://tcp_syn_recv",
+					PayloadSnippet: fmt.Sprintf("SYN_RECV 队列高达 %d，入站带宽 %.2f Mbps (%d PPS)", synRecv, rxMbps, rxPPS),
+					AutoBanned:     banned,
+					HitCount:       int64(synRecv),
+				})
+			}
+
+			pt := model.NetHistoryPoint{
+				Time:     now.Format("15:04:05"),
+				RxMbps:   rxMbps,
+				TxMbps:   txMbps,
+				SynRecv:  synRecv,
+				CCPeakIP: peakIPCount,
+			}
+
+			e.netMu.Lock()
+			e.netHistory = append(e.netHistory, pt)
+			if len(e.netHistory) > 40 {
+				e.netHistory = e.netHistory[len(e.netHistory)-40:]
+			}
+			e.latestNet = model.NetworkTelemetry{
+				Timestamp:        now.Unix(),
+				RxMbps:           rxMbps,
+				TxMbps:           txMbps,
+				RxPPS:            rxPPS,
+				TxPPS:            txPPS,
+				SynRecvCount:     synRecv,
+				EstablishedCount: est,
+				TimeWaitCount:    tw,
+				ActiveCCHosts:    activeCC,
+				UnderSYNFlood:    underSyn,
+				UnderCCAttack:    activeCC > 0,
+				TopSynIPs:        topSynIPs,
+			}
+			e.netMu.Unlock()
+		}
+	}
+}
+
+func readLinuxProcNetDev() (rxBytes, txBytes, rxPkts, txPkts uint64) {
+	data, err := os.ReadFile("/proc/net/dev")
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		colon := strings.IndexByte(line, ':')
+		if colon < 0 {
+			continue
+		}
+		iface := strings.TrimSpace(line[:colon])
+		if iface == "lo" || strings.HasPrefix(iface, "docker") || strings.HasPrefix(iface, "veth") || strings.HasPrefix(iface, "br-") {
+			continue
+		}
+		fields := strings.Fields(line[colon+1:])
+		if len(fields) >= 10 {
+			rb, _ := strconv.ParseUint(fields[0], 10, 64)
+			rp, _ := strconv.ParseUint(fields[1], 10, 64)
+			tb, _ := strconv.ParseUint(fields[8], 10, 64)
+			tp, _ := strconv.ParseUint(fields[9], 10, 64)
+			rxBytes += rb
+			rxPkts += rp
+			txBytes += tb
+			txPkts += tp
+		}
+	}
+	return
+}
+
+func readLinuxTCPStates() (synRecv, est, timeWait int, topSynIPs []string) {
+	synByIP := make(map[string]int)
+	for _, procFile := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		f, err := os.Open(procFile)
+		if err != nil {
+			continue
+		}
+		scanner := bufio.NewScanner(f)
+		first := true
+		for scanner.Scan() {
+			if first {
+				first = false
+				continue
+			}
+			fields := strings.Fields(scanner.Text())
+			if len(fields) < 4 {
+				continue
+			}
+			switch fields[3] {
+			case "01":
+				est++
+			case "03":
+				synRecv++
+				if ip := parseProcHexIPv4(fields[2]); ip != "" {
+					synByIP[ip]++
+				}
+			case "06":
+				timeWait++
+			}
+		}
+		_ = f.Close()
+	}
+
+	type kv struct {
+		ip  string
+		cnt int
+	}
+	var pairs []kv
+	for k, v := range synByIP {
+		pairs = append(pairs, kv{k, v})
+	}
+	sort.Slice(pairs, func(i, j int) bool { return pairs[i].cnt > pairs[j].cnt })
+	for i := 0; i < len(pairs) && i < 5; i++ {
+		topSynIPs = append(topSynIPs, pairs[i].ip)
+	}
+	return
+}
+
+func parseProcHexIPv4(remAddr string) string {
+	colon := strings.IndexByte(remAddr, ':')
+	if colon != 8 {
+		return ""
+	}
+	b, err := hex.DecodeString(remAddr[:8])
+	if err != nil || len(b) != 4 {
+		return ""
+	}
+	ip := net.IPv4(b[3], b[2], b[1], b[0])
+	if ip.IsLoopback() || ip.IsPrivate() {
+		return ""
+	}
+	return ip.String()
+}
+
+var sshFailRegex = regexp.MustCompile(`(?:Failed password for (?:invalid user )?|Invalid user )(\S+) from ([0-9a-fA-F\.:]+)`)
+
+func (e *Engine) watchSSHAuthLog() {
+	candidates := []string{"/var/log/auth.log", "/var/log/secure"}
+	var logPath string
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			logPath = c
+			break
+		}
+	}
+	if logPath == "" {
+		return
+	}
+
+	f, err := os.Open(logPath)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Seek(0, io.SeekEnd)
+	reader := bufio.NewReader(f)
+
+	failCounts := make(map[string]int)
+	var windowSlot int64
+
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		default:
+			line, readErr := reader.ReadString('\n')
+			if len(line) > 0 {
+				settings := e.store.GetSettings()
+				if settings.Security.EnableSSHGuard {
+					if m := sshFailRegex.FindStringSubmatch(line); len(m) == 3 {
+						user := m[1]
+						ip := m[2]
+						now := time.Now().Unix()
+						curWin := now / 300
+						if windowSlot != curWin {
+							windowSlot = curWin
+							failCounts = make(map[string]int)
+						}
+						failCounts[ip]++
+						cnt := failCounts[ip]
+
+						geo := e.locator.Lookup(ip)
+						maxFails := settings.Security.SSHMaxFails
+						if maxFails <= 0 {
+							maxFails = 5
+						}
+						banned := false
+						if settings.Security.AutoMitigate && cnt >= maxFails {
+							if _, bErr := e.fw.BlockIP(ip, fmt.Sprintf("自动防御: SSH 暴力破解 (%s 失败 %d 次)", user, cnt), "host", "", settings.Security.AutoBanDurationSec); bErr == nil {
+								banned = true
+							}
+						}
+
+						_ = e.store.RecordSecurityEvent(model.SecurityEvent{
+							Timestamp:      now,
+							NodeID:         "local",
+							SiteID:         "host",
+							SiteName:       "宿主机 SSH (22)",
+							Category:       "ssh_brute",
+							Severity:       "high",
+							AttackLabel:    "SSH 暴力破解猜解",
+							SourceIP:       ip,
+							Country:        geo.Country,
+							Province:       geo.Province,
+							City:           geo.City,
+							ISP:            geo.ISP,
+							Method:         "SSH",
+							TargetURI:      "sshd://login",
+							PayloadSnippet: fmt.Sprintf("尝试登录账号 [%s] 失败 (5分钟内第 %d 次)", user, cnt),
+							AutoBanned:     banned,
+							HitCount:       1,
+						})
+
+						if banned && settings.Webhook.OnSSHBrute {
+							e.webhook.NotifyIfAllowed(
+								settings.Webhook,
+								"ssh_"+ip,
+								"服务器 SSH 暴力破解已自动封禁",
+								fmt.Sprintf("- **攻击源 IP**: `%s` (%s %s %s)\n- **尝试爆破账号**: `%s`\n- **累计失败次数**: %d 次\n- **处置动作**: 已下发内核防火墙自动拉黑",
+									ip, geo.Country, geo.Province, geo.ISP, user, cnt),
+							)
+						}
+					}
+				}
+			}
+			if readErr != nil {
+				time.Sleep(1 * time.Second)
+			}
+		}
+	}
+}
+
+// ==================== SSL Certificate Expiry & Health Inspection ====================
+
+func (e *Engine) sslInspectionLoop() {
+	// Initial delayed check after startup, then every 6 hours
+	select {
+	case <-e.stopCh:
+		return
+	case <-time.After(5 * time.Second):
+		e.RunSSLInspection()
+	}
+
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case <-ticker.C:
+			e.RunSSLInspection()
+		}
+	}
+}
+
+func (e *Engine) RunSSLInspection() []model.SSLCertStatus {
+	sites, err := e.store.ListSites()
+	if err != nil {
+		return nil
+	}
+	settings := e.store.GetSettings()
+	warnDays := settings.Security.SSLWarnDays
+	if warnDays <= 0 {
+		warnDays = 14
+	}
+
+	var results []model.SSLCertStatus
+	for _, s := range sites {
+		if !s.Enabled {
+			continue
+		}
+		domain := strings.TrimSpace(s.Name)
+		if len(s.Domains) > 0 && s.Domains[0] != "" {
+			domain = strings.TrimSpace(s.Domains[0])
+		}
+		if domain == "" || strings.Contains(domain, "_") {
+			continue
+		}
+		status := inspectDomainTLS(s.ID, s.Name, domain, warnDays)
+		results = append(results, status)
+
+		if status.Valid && status.DaysRemaining <= warnDays && settings.Webhook.OnSSLExpiry {
+			e.webhook.NotifyIfAllowed(
+				settings.Webhook,
+				"ssl_"+domain,
+				"网站 SSL 证书即将到期预警",
+				fmt.Sprintf("- **域名**: `%s`\n- **签发机构**: %s\n- **剩余有效天数**: **%d 天**\n- **到期时间**: %s",
+					domain, status.Issuer, status.DaysRemaining, time.Unix(status.NotAfter, 0).Format("2006-01-02 15:04")),
+			)
+		}
+	}
+
+	e.sslMu.Lock()
+	e.sslCache = results
+	e.sslMu.Unlock()
+	return results
+}
+
+func inspectDomainTLS(siteID, siteName, domain string, warnDays int) model.SSLCertStatus {
+	now := time.Now()
+	res := model.SSLCertStatus{
+		SiteID:    siteID,
+		SiteName:  siteName,
+		Domain:    domain,
+		CheckedAt: now.Unix(),
+	}
+
+	dialer := &net.Dialer{Timeout: 4 * time.Second}
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(domain, "443"), &tls.Config{
+		ServerName:         domain,
+		InsecureSkipVerify: true, // Allow inspecting expired or self-signed certs accurately
+	})
+	if err != nil {
+		res.Valid = false
+		res.StatusLevel = "error"
+		res.Error = "未开放 443 端口或无法建立 TLS 连接"
+		return res
+	}
+	defer conn.Close()
+
+	state := conn.ConnectionState()
+	switch state.Version {
+	case tls.VersionTLS13:
+		res.Protocol = "TLS 1.3"
+	case tls.VersionTLS12:
+		res.Protocol = "TLS 1.2"
+	default:
+		res.Protocol = "TLS 1.0/1.1"
+	}
+
+	certs := state.PeerCertificates
+	if len(certs) == 0 {
+		res.StatusLevel = "error"
+		res.Error = "未获取到服务端证书链"
+		return res
+	}
+
+	leaf := certs[0]
+	res.Issuer = leaf.Issuer.CommonName
+	if res.Issuer == "" && len(leaf.Issuer.Organization) > 0 {
+		res.Issuer = leaf.Issuer.Organization[0]
+	}
+	res.Subject = leaf.Subject.CommonName
+	res.NotBefore = leaf.NotBefore.Unix()
+	res.NotAfter = leaf.NotAfter.Unix()
+	days := int(leaf.NotAfter.Sub(now).Hours() / 24)
+	res.DaysRemaining = days
+	res.Valid = days >= 0
+
+	switch {
+	case days <= 3:
+		res.StatusLevel = "critical"
+	case days <= warnDays:
+		res.StatusLevel = "warning"
+	default:
+		res.StatusLevel = "healthy"
+	}
+	return res
+}

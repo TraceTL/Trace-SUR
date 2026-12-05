@@ -1,0 +1,12 @@
+# Build outputs & runtime data
+/dist/
+/data/
+/trace.exe
+/trace
+web/node_modules/
+assets/dist/
+!assets/dist/.gitkeep
+*.log
+*.db
+*.db-wal
+*.db-shm

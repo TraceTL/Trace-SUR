@@ -1,0 +1,49 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    background-color: #F8F9FA;
+    color: #202124;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Google Material 3 subtle scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #DADCE0;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #BDC1C6;
+}
+
+@layer components {
+  .g-card {
+    @apply bg-white border border-gdivider rounded-xl transition-shadow;
+  }
+  .g-btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-full bg-gblue text-white text-sm font-medium hover:bg-gblue-hover active:scale-[0.99] transition disabled:opacity-50;
+  }
+  .g-btn-secondary {
+    @apply inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-full bg-white border border-gborder text-gtext text-sm font-medium hover:bg-gsurface active:bg-gray-100 transition disabled:opacity-50;
+  }
+  .g-input {
+    @apply w-full px-3.5 py-2 text-sm bg-white border border-gborder rounded-lg text-gtext placeholder:text-gray-400 focus:outline-none focus:border-gblue focus:ring-2 focus:ring-gblue/15 transition;
+  }
+  .g-chip {
+    @apply inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition cursor-pointer select-none;
+  }
+}
