@@ -372,8 +372,9 @@ func (e *Engine) GetSpiderStats(nodeID, siteID string, startTS, endTS int64) ([]
 	whereClause, baseArgs := buildSiteWhere(nodeID, siteID)
 	sDay, eDay := dayRangeStrings(startTS, endTS)
 
-	q := fmt.Sprintf(`SELECT spider_name, MAX(spider_label), SUM(requests), SUM(bytes_sent),
-		SUM(s2xx), SUM(s3xx), SUM(s4xx), SUM(s5xx)
+	q := fmt.Sprintf(`SELECT spider_name, MAX(spider_label), SUM(requests),
+		COALESCE(SUM(verified_requests),0), COALESCE(SUM(fake_requests),0),
+		SUM(bytes_sent), SUM(s2xx), SUM(s3xx), SUM(s4xx), SUM(s5xx)
 		FROM daily_spider_stats WHERE %s AND day_str >= ? AND day_str <= ?
 		GROUP BY spider_name ORDER BY SUM(requests) DESC`, whereClause)
 	args := append(append([]any{}, baseArgs...), sDay, eDay)
@@ -383,7 +384,10 @@ func (e *Engine) GetSpiderStats(nodeID, siteID string, startTS, endTS int64) ([]
 	if err == nil {
 		for rows.Next() {
 			var st model.SpiderStat
-			if rows.Scan(&st.SpiderName, &st.SpiderLabel, &st.Requests, &st.BytesSent, &st.Status2xx, &st.Status3xx, &st.Status4xx, &st.Status5xx) == nil {
+			if rows.Scan(&st.SpiderName, &st.SpiderLabel, &st.Requests, &st.VerifiedRequests, &st.FakeRequests, &st.BytesSent, &st.Status2xx, &st.Status3xx, &st.Status4xx, &st.Status5xx) == nil {
+				if st.VerifiedRequests == 0 && st.FakeRequests == 0 {
+					st.VerifiedRequests = st.Requests
+				}
 				total += st.Requests
 				list = append(list, st)
 			}

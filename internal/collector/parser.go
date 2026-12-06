@@ -88,8 +88,11 @@ func (p *Parser) ParseAccessLine(nodeID, siteID, defaultHost, line string, rule 
 		return nil, false
 	}
 
-	// 5. Enrich User-Agent & Spider
+	// 5. Enrich User-Agent & True/Fake Spider Verification (Official CIDR + Async FCrDNS)
 	entry.SpiderName, entry.SpiderLabel, entry.DeviceType, entry.OS, entry.Browser = enricher.ParseUserAgent(entry.UserAgent)
+	if entry.SpiderName != "" {
+		entry.SpiderVerified = enricher.VerifySpider(entry.SpiderName, entry.RemoteIP)
+	}
 	if !rule.CountBotTraffic && (entry.DeviceType == "Spider" || entry.DeviceType == "Bot") {
 		return nil, false
 	}

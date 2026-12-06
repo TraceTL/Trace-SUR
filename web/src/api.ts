@@ -16,11 +16,12 @@ export function buildTimeQuery(tr: TimeRangeState): string {
 export async function apiFetch<T = any>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'include',
+    ...options,
     headers: {
       'Content-Type': 'application/json',
+      'X-Trace-Requested-With': 'TracePanel',
       ...(options?.headers || {}),
     },
-    ...options,
   });
   if (res.status === 401 && !url.includes('/api/v1/auth/login') && !url.includes('/api/v1/public/bootstrap')) {
     window.dispatchEvent(new CustomEvent('tl-unauthorized'));

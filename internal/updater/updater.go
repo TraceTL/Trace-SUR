@@ -3,6 +3,8 @@ package updater
 import (
 	"archive/tar"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"time"
 )
 
+// DefaultRepo is locked to the official Trace release repository to prevent Web UI supply-chain hijacking.
 const DefaultRepo = "TraceTL/Trace-SUR"
 
 type UpdateInfo struct {
@@ -27,6 +30,7 @@ type UpdateInfo struct {
 	PublishedAt    string `json:"published_at"`
 	AssetName      string `json:"asset_name"`
 	AssetAPIURL    string `json:"-"`
+	ChecksumAPIURL string `json:"-"`
 }
 
 type ghRelease struct {
@@ -40,8 +44,10 @@ type ghRelease struct {
 	} `json:"assets"`
 }
 
-// ResolveCredentials merges explicit params, saved settings, update.conf (written by install.sh), and env vars.
-func ResolveCredentials(dataDir, repo, token, proxy string) (string, string, string) {
+// ResolveCredentials reads update credentials strictly from root-owned update.conf / env vars,
+// ignoring untrusted repo overrides to eliminate privilege escalation vectors.
+func ResolveCredentials(dataDir, _ignoredWebRepo, token, proxy string) (string, string, string) {
+	repo := ""
 	if dataDir != "" {
 		if b, err := os.ReadFile(filepath.Join(dataDir, "update.conf")); err == nil {
 			for _, line := range strings.Split(string(b), "\n") {
@@ -111,11 +117,13 @@ func CheckLatest(repo, token, currentVersion string) (*UpdateInfo, error) {
 	}
 
 	wantAsset := fmt.Sprintf("trace-%s-%s.tar.gz", runtime.GOOS, runtime.GOARCH)
-	var assetURL string
+	var assetURL, sumURL string
 	for _, a := range rel.Assets {
 		if a.Name == wantAsset {
 			assetURL = a.URL
-			break
+		}
+		if a.Name == "SHA256SUMS" {
+			sumURL = a.URL
 		}
 	}
 
@@ -131,10 +139,53 @@ func CheckLatest(repo, token, currentVersion string) (*UpdateInfo, error) {
 		PublishedAt:    rel.PublishedAt,
 		AssetName:      wantAsset,
 		AssetAPIURL:    assetURL,
+		ChecksumAPIURL: sumURL,
 	}, nil
 }
 
-// ApplySelfUpdate downloads the private release tarball, verifies the binary, and atomically replaces the executable.
+func downloadAssetBytes(rawURL, token, proxy string, timeout time.Duration) ([]byte, error) {
+	u := rawURL
+	if proxy != "" {
+		u = strings.TrimRight(proxy, "/") + "/" + u
+	}
+	req, err := http.NewRequest("GET", u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/octet-stream")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 128<<20))
+}
+
+func verifySHA256Manifest(manifestText, assetName, actualHex string) error {
+	for _, line := range strings.Split(manifestText, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) >= 2 {
+			fname := strings.TrimPrefix(fields[1], "*")
+			fname = filepath.Base(fname)
+			if fname == assetName {
+				if strings.EqualFold(fields[0], actualHex) {
+					return nil
+				}
+				return fmt.Errorf("SHA256 哈希校验不匹配！期望 %s，实际 %s，已中止更新防止篡改", fields[0], actualHex)
+			}
+		}
+	}
+	return fmt.Errorf("SHA256SUMS 清单中未找到 %s 的签名记录", assetName)
+}
+
+// ApplySelfUpdate downloads the release tarball, strictly verifies SHA256SUMS, checks the binary, and atomically replaces the executable.
 func ApplySelfUpdate(repo, token, proxy, currentVersion string) (*UpdateInfo, error) {
 	if runtime.GOOS != "linux" {
 		return nil, errors.New("一键热更新仅在 Linux 服务器生产环境生效")
@@ -146,29 +197,24 @@ func ApplySelfUpdate(repo, token, proxy, currentVersion string) (*UpdateInfo, er
 	if info.AssetAPIURL == "" {
 		return info, fmt.Errorf("最新版本 %s 中未找到适配当前架构的发行包 (%s)", info.LatestVersion, info.AssetName)
 	}
-
-	downloadURL := info.AssetAPIURL
-	if proxy != "" {
-		downloadURL = strings.TrimRight(proxy, "/") + "/" + downloadURL
+	if info.ChecksumAPIURL == "" {
+		return info, errors.New("安全拦截：该 Release 缺少 SHA256SUMS 完整性签名文件，已拒绝自动替换")
 	}
 
-	req, err := http.NewRequest("GET", downloadURL, nil)
+	sumBytes, err := downloadAssetBytes(info.ChecksumAPIURL, token, proxy, 30*time.Second)
 	if err != nil {
-		return info, err
-	}
-	req.Header.Set("Accept", "application/octet-stream")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+		return info, fmt.Errorf("下载 SHA256SUMS 校验文件失败: %w", err)
 	}
 
-	client := &http.Client{Timeout: 180 * time.Second}
-	resp, err := client.Do(req)
+	pkgBytes, err := downloadAssetBytes(info.AssetAPIURL, token, proxy, 180*time.Second)
 	if err != nil {
 		return info, fmt.Errorf("下载更新包失败: %w", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return info, fmt.Errorf("下载私有资产失败: HTTP %d", resp.StatusCode)
+
+	digest := sha256.Sum256(pkgBytes)
+	actualHex := hex.EncodeToString(digest[:])
+	if err := verifySHA256Manifest(string(sumBytes), info.AssetName, actualHex); err != nil {
+		return info, err
 	}
 
 	tmpDir, err := os.MkdirTemp("", "trace-update-*")
@@ -177,15 +223,24 @@ func ApplySelfUpdate(repo, token, proxy, currentVersion string) (*UpdateInfo, er
 	}
 	defer os.RemoveAll(tmpDir)
 
+	pkgPath := filepath.Join(tmpDir, info.AssetName)
+	if err := os.WriteFile(pkgPath, pkgBytes, 0600); err != nil {
+		return info, err
+	}
+	pkgFile, err := os.Open(pkgPath)
+	if err != nil {
+		return info, err
+	}
 	newBinPath := filepath.Join(tmpDir, "trace")
-	if err := extractTraceBinaryFromTarGz(resp.Body, newBinPath); err != nil {
-		return info, fmt.Errorf("解压更新包失败: %w", err)
+	extErr := extractTraceBinaryFromTarGz(pkgFile, newBinPath)
+	_ = pkgFile.Close()
+	if extErr != nil {
+		return info, fmt.Errorf("解压更新包失败: %w", extErr)
 	}
 	if err := os.Chmod(newBinPath, 0755); err != nil {
 		return info, err
 	}
 
-	// Integrity check: verify new binary actually runs `version` before touching production executable
 	if out, err := exec.Command(newBinPath, "version").CombinedOutput(); err != nil {
 		return info, fmt.Errorf("新版本二进制自检失败: %v (%s)", err, string(out))
 	}
@@ -201,7 +256,6 @@ func ApplySelfUpdate(repo, token, proxy, currentVersion string) (*UpdateInfo, er
 	stagedNext := targetPath + ".new"
 	backupOld := targetPath + ".bak"
 
-	// Copy to same filesystem as targetPath for atomic os.Rename
 	if err := copyFile(newBinPath, stagedNext, 0755); err != nil {
 		return info, fmt.Errorf("写入临时目标文件失败: %w", err)
 	}

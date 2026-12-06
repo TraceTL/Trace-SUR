@@ -10,12 +10,14 @@ type PanelSettings struct {
 	BaotaCDNRealIPEnabled bool           `json:"baota_cdn_realip_enabled"`
 	CustomCDNBlocks       []string       `json:"custom_cdn_blocks"`
 	ListenAddr            string         `json:"listen_addr"`
+	BindLocalOnly         bool           `json:"bind_local_only"` // 127.0.0.1 only (for Baota Nginx reverse proxy)
 	Port                  int            `json:"port"`
 	SecurityEntrance      string         `json:"security_entrance"`
 	AdminUser             string         `json:"admin_user"`
 	PasswordHash          string         `json:"-"`
 	JWTSecret             string         `json:"-"`
 	EnableHTTPS           bool           `json:"enable_https"`
+	AutoSelfSignedTLS     bool           `json:"auto_self_signed_tls"`
 	TLSCertFile           string         `json:"tls_cert_file"`
 	TLSKeyFile            string         `json:"tls_key_file"`
 	AgentToken            string         `json:"agent_token"`
@@ -50,10 +52,17 @@ type SecurityPolicy struct {
 	AutoMitigate        bool    `json:"auto_mitigate"`         // Auto-ban via kernel firewall on threshold breach
 	AutoBanDurationSec  int64   `json:"auto_ban_duration_sec"` // Default 3600s
 	WAFAutoBanHits      int     `json:"waf_auto_ban_hits"`     // Default 5 high-risk WAF payloads -> auto-ban
-	EnableSSHGuard      bool    `json:"enable_ssh_guard"`      // Monitor /var/log/auth.log & /var/log/secure
-	SSHMaxFails         int     `json:"ssh_max_fails"`         // Default 5 failed logins -> auto-ban
-	SSLWarnDays         int     `json:"ssl_warn_days"`         // Default 14 days
-	DefendedRegion      string  `json:"defended_region"`       // Map flyline destination
+	EnableSSHGuard      bool     `json:"enable_ssh_guard"`      // Monitor /var/log/auth.log, /var/log/secure & journald
+	EnableSSHPortBlock  bool     `json:"enable_ssh_port_block"` // Physically isolated SSH port temporary jail
+	SSHMaxFails         int      `json:"ssh_max_fails"`         // Default 5 failed logins -> auto-ban
+	SSLWarnDays         int      `json:"ssl_warn_days"`         // Default 14 days
+	DefendedRegion      string   `json:"defended_region"`       // Map flyline destination
+	GeoBlockMode        string   `json:"geo_block_mode"`        // "off" | "block_overseas" | "block_list" | "allow_list"
+	GeoCountries        []string `json:"geo_countries"`         // Target countries/provinces
+	GeoAllowSpiders     bool     `json:"geo_allow_spiders"`     // Auto-exempt verified Googlebot/Bingbot from Geo block
+	AutoBlockFakeSpider bool     `json:"auto_block_fake_spider"`
+	EnableUptimeCheck   bool     `json:"enable_uptime_check"`
+	TamperKeywords      []string `json:"tamper_keywords"`
 }
 
 // WebhookConfig configures instant push alerts across Telegram, WeCom, DingTalk, and Feishu.
@@ -295,9 +304,10 @@ type LogEntry struct {
 	Province      string  `json:"province"`
 	City          string  `json:"city"`
 	ISP           string  `json:"isp"`
-	SpiderName    string  `json:"spider_name"`
-	SpiderLabel   string  `json:"spider_label"`
-	DeviceType    string  `json:"device_type"`
+	SpiderName     string  `json:"spider_name"`
+	SpiderLabel    string  `json:"spider_label"`
+	SpiderVerified int     `json:"spider_verified"` // 1 = verified true spider, -1 = spoofed fake spider, 0 = normal/unverified
+	DeviceType     string  `json:"device_type"`
 	OS            string  `json:"os"`
 	Browser       string  `json:"browser"`
 	IsPV          bool    `json:"is_pv"`
@@ -325,8 +335,9 @@ type OverviewStats struct {
 	StatusBreakdown map[string]int64 `json:"status_breakdown"`
 	Trend           []TrendPoint     `json:"trend"`
 	PrevTrend       []TrendPoint     `json:"prev_trend,omitempty"`
-	TopProvinces    []GeoStat        `json:"top_provinces"`
-	TopCountries    []GeoStat        `json:"top_countries"`
+	TopProvinces    []GeoStat            `json:"top_provinces"`
+	TopCountries    []GeoStat            `json:"top_countries"`
+	HostMetrics     *HostResourceMetrics `json:"host_metrics,omitempty"`
 }
 
 type TrendPoint struct {
@@ -343,15 +354,64 @@ type TrendPoint struct {
 }
 
 type SpiderStat struct {
-	SpiderName  string  `json:"spider_name"`
-	SpiderLabel string  `json:"spider_label"`
-	Requests    int64   `json:"requests"`
-	BytesSent   int64   `json:"bytes_sent"`
-	Status2xx   int64   `json:"status_2xx"`
-	Status3xx   int64   `json:"status_3xx"`
-	Status4xx   int64   `json:"status_4xx"`
-	Status5xx   int64   `json:"status_5xx"`
-	Percentage  float64 `json:"percentage"`
+	SpiderName       string  `json:"spider_name"`
+	SpiderLabel      string  `json:"spider_label"`
+	Requests         int64   `json:"requests"`
+	VerifiedRequests int64   `json:"verified_requests"`
+	FakeRequests     int64   `json:"fake_requests"`
+	BytesSent        int64   `json:"bytes_sent"`
+	Status2xx        int64   `json:"status_2xx"`
+	Status3xx        int64   `json:"status_3xx"`
+	Status4xx        int64   `json:"status_4xx"`
+	Status5xx        int64   `json:"status_5xx"`
+	Percentage       float64 `json:"percentage"`
+}
+
+type FakeSpiderRecord struct {
+	IP          string `json:"ip"`
+	ClaimedName string `json:"claimed_name"`
+	Country     string `json:"country"`
+	Province    string `json:"province"`
+	ISP         string `json:"isp"`
+	Requests    int64  `json:"requests"`
+	LastSeen    int64  `json:"last_seen"`
+	IsBlocked   bool   `json:"is_blocked"`
+}
+
+type SiteHealthStatus struct {
+	SiteID          string  `json:"site_id"`
+	SiteName        string  `json:"site_name"`
+	ProbeURL        string  `json:"probe_url"`
+	Reachable       bool    `json:"reachable"`
+	StatusCode      int     `json:"status_code"`
+	LatencyMs       float64 `json:"latency_ms"`
+	TamperDetected  bool    `json:"tamper_detected"`
+	TamperKeyword   string  `json:"tamper_keyword,omitempty"`
+	Error           string  `json:"error,omitempty"`
+	CheckedAt       int64   `json:"checked_at"`
+}
+
+type HostResourceMetrics struct {
+	CPUPercent   float64 `json:"cpu_percent"`
+	MemUsedMB    uint64  `json:"mem_used_mb"`
+	MemTotalMB   uint64  `json:"mem_total_mb"`
+	MemPercent   float64 `json:"mem_percent"`
+	Load1        float64 `json:"load1"`
+	Load5        float64 `json:"load5"`
+	Load15       float64 `json:"load15"`
+	DiskUsedPct  float64 `json:"disk_used_pct"`
+	SSHLogSource string  `json:"ssh_log_source,omitempty"`
+}
+
+type RefererStat struct {
+	Domain           string  `json:"domain"`
+	Category         string  `json:"category"` // "direct" | "search" | "social" | "external"
+	Requests         int64   `json:"requests"`
+	BytesSent        int64   `json:"bytes_sent"`
+	StaticRequests   int64   `json:"static_requests"`
+	StaticBytes      int64   `json:"static_bytes"`
+	IsHotlinkSuspect bool    `json:"is_hotlink_suspect"`
+	Percentage       float64 `json:"percentage"`
 }
 
 type ClientStat struct {

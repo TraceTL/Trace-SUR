@@ -61,6 +61,8 @@ export const SettingsPage: React.FC<{
   const [excludeIPText, setExcludeIPText] = useState('');
   const [whitelistText, setWhitelistText] = useState('');
   const [customCDNText, setCustomCDNText] = useState('');
+  const [geoCountriesText, setGeoCountriesText] = useState('');
+  const [tamperKeywordsText, setTamperKeywordsText] = useState('');
   const [smtpToText, setSmtpToText] = useState('');
 
   const [oldPassword, setOldPassword] = useState('');
@@ -85,6 +87,8 @@ export const SettingsPage: React.FC<{
         setExcludeIPText((gf.exclude_ips || []).join(', '));
         setWhitelistText((s.whitelist_ips || []).join(', '));
         setCustomCDNText((s.custom_cdn_blocks || []).join(', '));
+        setGeoCountriesText((s.security?.geo_countries || []).join(', '));
+        setTamperKeywordsText((s.security?.tamper_keywords || []).join(', '));
         setSmtpToText((s.smtp?.to_emails || []).join(', '));
       })
       .catch((e) => notify(e.message, true));
@@ -116,6 +120,11 @@ export const SettingsPage: React.FC<{
     ...settings,
     whitelist_ips: splitList(whitelistText),
     custom_cdn_blocks: splitList(customCDNText),
+    security: {
+      ...settings.security,
+      geo_countries: splitList(geoCountriesText),
+      tamper_keywords: splitList(tamperKeywordsText),
+    },
     global_filter: {
       ...settings.global_filter,
       exclude_extensions: splitList(extText),
@@ -1121,6 +1130,101 @@ export const SettingsPage: React.FC<{
               </div>
             </div>
 
+            {/* Extended v2.2 Mainstream Capabilities: GeoIP Access Control + Fake Spider + Isolated SSH + Uptime/Tamper */}
+            <div className="bg-gsurface p-4 rounded-2xl border border-gdivider space-y-4">
+              <div className="font-semibold text-gtext">
+                进阶主动防御扩展（地域封禁 · 假蜘蛛自动拉黑 · SSH 独立限时监狱 · 暗链篡改巡检）
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-gmuted mb-1">GeoIP 地域访问控制模式</label>
+                  <select
+                    value={sec.geo_block_mode || 'off'}
+                    onChange={(e) => setSettings({ ...settings, security: { ...sec, geo_block_mode: e.target.value } })}
+                    className="g-input font-medium"
+                  >
+                    <option value="off">关闭地域限制（全球正常放行）</option>
+                    <option value="block_overseas">🌏 一键拦截全部中国境外访问</option>
+                    <option value="block_list">🚫 拦截下方指定国家 / 省份</option>
+                    <option value="allow_list">✅ 仅放行下方指定国家 / 省份</option>
+                  </select>
+                </div>
+                <div className="md:col-span-2">
+                  <label className="block text-gmuted mb-1">
+                    指定国家或国内省份名单（逗号分隔，用于黑名单或白名单模式，如：美国, 俄罗斯 或 广东, 北京）
+                  </label>
+                  <input
+                    value={geoCountriesText}
+                    onChange={(e) => setGeoCountriesText(e.target.value)}
+                    disabled={!sec.geo_block_mode || sec.geo_block_mode === 'off' || sec.geo_block_mode === 'block_overseas'}
+                    placeholder="例如：美国, 荷兰, 俄罗斯"
+                    className="g-input disabled:opacity-50"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-6 pt-1">
+                <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
+                  <input
+                    type="checkbox"
+                    checked={sec.geo_allow_spiders !== false}
+                    onChange={(e) =>
+                      setSettings({ ...settings, security: { ...sec, geo_allow_spiders: e.target.checked } })
+                    }
+                    className="rounded text-ggreen"
+                  />
+                  <span>地域封禁自动豁免已核验真蜘蛛（Googlebot / Bingbot 不受禁海外影响，保护 SEO）</span>
+                </label>
+
+                <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
+                  <input
+                    type="checkbox"
+                    checked={!!sec.auto_block_fake_spider}
+                    onChange={(e) =>
+                      setSettings({ ...settings, security: { ...sec, auto_block_fake_spider: e.target.checked } })
+                    }
+                    className="rounded text-gred"
+                  />
+                  <span>自动拦截冒充百度/谷歌 UA 的伪装假蜘蛛</span>
+                </label>
+
+                <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
+                  <input
+                    type="checkbox"
+                    checked={!!sec.enable_ssh_port_block}
+                    onChange={(e) =>
+                      setSettings({ ...settings, security: { ...sec, enable_ssh_port_block: e.target.checked } })
+                    }
+                    className="rounded text-gblue"
+                  />
+                  <span>启用 SSH 独立端口临时监狱（单次最长限时封禁 1 小时自动恢复，已登录面板 IP 免死）</span>
+                </label>
+
+                <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
+                  <input
+                    type="checkbox"
+                    checked={sec.enable_uptime_check !== false}
+                    onChange={(e) =>
+                      setSettings({ ...settings, security: { ...sec, enable_uptime_check: e.target.checked } })
+                    }
+                    className="rounded text-gblue"
+                  />
+                  <span>启用每 3 分钟站点主动探活与首页暗链篡改扫描</span>
+                </label>
+              </div>
+
+              <div>
+                <label className="block text-gmuted mb-1">首页暗链 / 敏感词篡改告警词库（逗号分隔）</label>
+                <input
+                  value={tamperKeywordsText}
+                  onChange={(e) => setTamperKeywordsText(e.target.value)}
+                  placeholder="澳门新葡京, 博彩, 六合彩, 时时彩"
+                  className="g-input"
+                />
+              </div>
+            </div>
+
             <div className="pt-2 flex justify-end">
               <button type="submit" disabled={saving} className="g-btn-primary">
                 <Save className="w-4 h-4" />
@@ -1619,12 +1723,98 @@ export const SettingsPage: React.FC<{
                   基础配置白名单 IP / 网段（逗号分隔，与下方「白名单管理中心」双向协同保护）
                 </label>
                 <textarea
-                  rows={3}
+                  rows={2}
                   value={whitelistText}
                   onChange={(e) => setWhitelistText(e.target.value)}
                   className="g-input font-mono"
                   placeholder="127.0.0.1, ::1"
                 />
+              </div>
+
+              {/* HTTPS Encryption & 127.0.0.1 Reverse-Proxy Hardening (#5) */}
+              <div className="bg-gsurface p-4 rounded-xl border border-gdivider space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-gtext">面板传输加密 (HTTPS) 与监听边界加固</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendingConfirm({
+                        title: '确认一键生成自签名证书并开启 HTTPS？',
+                        diffs: [
+                          { label: '面板传输协议', before: settings.enable_https ? 'HTTPS' : '明文 HTTP', after: 'ECDSA P-256 加密 HTTPS' },
+                        ],
+                        impacts: [
+                          '将在数据目录自动生成 0600 权限的 10 年期自签名 TLS 证书，防止公网嗅探登录密码与 Cookie。',
+                          '配置保存后，在服务器执行 systemctl restart trace-panel 重启服务后请改用 https:// 访问面板。',
+                        ],
+                        confirmText: '确认生成并启用 HTTPS',
+                        execute: async () => {
+                          setSaving(true);
+                          try {
+                            const res = await apiFetch<{ message: string }>('/api/v1/settings/tls-selfsign', {
+                              method: 'POST',
+                              body: '{}',
+                            });
+                            notify(res.message);
+                            setPendingConfirm(null);
+                            loadAll();
+                          } catch (e: any) {
+                            notify(e.message, true);
+                          } finally {
+                            setSaving(false);
+                          }
+                        },
+                      });
+                    }}
+                    className="g-btn-secondary !py-1 !px-3 !text-[11px] !border-ggreen/40 !text-ggreen hover:!bg-ggreen-tint"
+                  >
+                    🔒 一键生成自签名证书开启 HTTPS
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap gap-5">
+                  <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
+                    <input
+                      type="checkbox"
+                      checked={!!settings.enable_https}
+                      onChange={(e) => setSettings({ ...settings, enable_https: e.target.checked })}
+                      className="rounded text-gblue"
+                    />
+                    <span>启用面板原生 HTTPS 监听</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
+                    <input
+                      type="checkbox"
+                      checked={!!settings.bind_local_only}
+                      onChange={(e) => setSettings({ ...settings, bind_local_only: e.target.checked })}
+                      className="rounded text-gblue"
+                    />
+                    <span>仅监听本机 127.0.0.1（推荐配合宝塔 Nginx HTTPS 反向代理使用，公网零端口暴露）</span>
+                  </label>
+                </div>
+
+                {settings.enable_https && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div>
+                      <label className="block text-gmuted mb-1">TLS 证书路径 (.crt/.pem，可填宝塔站点证书)</label>
+                      <input
+                        value={settings.tls_cert_file || ''}
+                        onChange={(e) => setSettings({ ...settings, tls_cert_file: e.target.value })}
+                        placeholder="/www/server/panel/vhost/cert/.../fullchain.pem"
+                        className="g-input font-mono bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-gmuted mb-1">TLS 私钥路径 (.key)</label>
+                      <input
+                        value={settings.tls_key_file || ''}
+                        onChange={(e) => setSettings({ ...settings, tls_key_file: e.target.value })}
+                        placeholder="/www/server/panel/vhost/cert/.../privkey.pem"
+                        className="g-input font-mono bg-white"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="pt-2 flex justify-end">
@@ -1683,11 +1873,11 @@ export const SettingsPage: React.FC<{
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-gmuted mb-1">GitHub 仓库 (支持公开免 Token 或私有仓库)</label>
+                    <label className="block text-gmuted mb-1">官方发布源仓库 (已锁定 + SHA256 签名防篡改)</label>
                     <input
-                      value={upd.repo || 'TraceTL/Trace-SUR'}
-                      onChange={(e) => setSettings({ ...settings, update: { ...upd, repo: e.target.value } })}
-                      className="g-input font-mono"
+                      value="TraceTL/Trace-SUR"
+                      disabled
+                      className="g-input font-mono bg-gsurface text-gmuted cursor-not-allowed"
                     />
                   </div>
                   <div>

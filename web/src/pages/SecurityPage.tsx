@@ -534,7 +534,9 @@ export const SecurityPage: React.FC<{
                   { k: 'sqli', l: 'SQL 注入' },
                   { k: 'lfi', l: '目录穿越' },
                   { k: 'xss', l: 'XSS 跨站' },
-                  { k: 'scanner', l: '恶意扫描器' },
+                  { k: 'scanner', l: '扫描器/假蜘蛛' },
+                  { k: 'geo_block', l: '地域封禁' },
+                  { k: 'tamper', l: '网页篡改' },
                   { k: 'custom_rule', l: '自定义规则' },
                   { k: 'ssh_brute', l: 'SSH 爆破' },
                 ].map((item) => (

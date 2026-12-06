@@ -21,6 +21,7 @@ import {
   Radar,
   LockKeyhole,
   Layers,
+  Share2,
 } from 'lucide-react';
 import { apiFetch, TimePreset, TimeRangeState } from './api';
 import { TLLogo } from './components/TLLogo';
@@ -33,6 +34,7 @@ import { SetupWizardPage } from './pages/SetupWizardPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { SitesPage } from './pages/SitesPage';
 import { SpidersPage } from './pages/SpidersPage';
+import { ReferersPage } from './pages/ReferersPage';
 import { ClientsPage } from './pages/ClientsPage';
 import { IPsPage } from './pages/IPsPage';
 import { URIsPage } from './pages/URIsPage';
@@ -50,6 +52,7 @@ type NavKey =
   | 'security'
   | 'sslguard'
   | 'spiders'
+  | 'referers'
   | 'clients'
   | 'ips'
   | 'uris'
@@ -178,9 +181,10 @@ export const App: React.FC = () => {
     { key: 'overview', label: '概览大屏', icon: <LayoutDashboard className="w-4 h-4" />, group: '实时报表' },
     { key: 'sites', label: '网站列表', icon: <Globe className="w-4 h-4" />, group: '实时报表' },
     { key: 'security', label: 'CC/DDoS 与攻击地图', icon: <Radar className="w-4 h-4" />, group: '安全态势', badge: 'HOT' },
-    { key: 'sslguard', label: 'SSL 证书与 SSH 防护', icon: <LockKeyhole className="w-4 h-4" />, group: '安全态势' },
+    { key: 'sslguard', label: '探活 · SSL 与 SSH 防护', icon: <LockKeyhole className="w-4 h-4" />, group: '安全态势' },
     { key: 'firewall', label: 'IP 封禁与白名单', icon: <ShieldBan className="w-4 h-4" />, group: '安全态势' },
-    { key: 'spiders', label: '蜘蛛统计 (SEO)', icon: <Bot className="w-4 h-4" />, group: '流量画像' },
+    { key: 'spiders', label: '真假蜘蛛统计 (SEO)', icon: <Bot className="w-4 h-4" />, group: '流量画像' },
+    { key: 'referers', label: '来路与防盗链分析', icon: <Share2 className="w-4 h-4" />, group: '流量画像' },
     { key: 'clients', label: '客户端统计', icon: <MonitorSmartphone className="w-4 h-4" />, group: '流量画像' },
     { key: 'ips', label: 'IP 与归属地统计', icon: <MapPin className="w-4 h-4" />, group: '流量画像' },
     { key: 'uris', label: 'URL 与耗时统计', icon: <Link2 className="w-4 h-4" />, group: '流量画像' },
@@ -484,6 +488,17 @@ export const App: React.FC = () => {
 
               {nav === 'spiders' && (
                 <SpidersPage
+                  siteId={siteId}
+                  timeRange={timeRange}
+                  refreshTick={refreshTick}
+                  onJumpLogs={jumpToLogs}
+                  onBlockIP={(ip) => setBlockModalIP(ip)}
+                  notify={notify}
+                />
+              )}
+
+              {nav === 'referers' && (
+                <ReferersPage
                   siteId={siteId}
                   timeRange={timeRange}
                   refreshTick={refreshTick}

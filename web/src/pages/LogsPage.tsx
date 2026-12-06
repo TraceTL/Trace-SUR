@@ -25,6 +25,7 @@ export interface LogPresetFilter {
   uri?: string;
   spider?: string;
   status?: string;
+  referer?: string;
 }
 
 export const LogsPage: React.FC<{
@@ -43,7 +44,7 @@ export const LogsPage: React.FC<{
   const [domain, setDomain] = useState('');
   const [spider, setSpider] = useState(presetFilter?.spider || 'all');
   const [ua, setUa] = useState('');
-  const [referer, setReferer] = useState('');
+  const [referer, setReferer] = useState(presetFilter?.referer || '');
   const [minLatency, setMinLatency] = useState('');
   const [onlyPost, setOnlyPost] = useState(false);
 
@@ -60,6 +61,7 @@ export const LogsPage: React.FC<{
       setUri(presetFilter.uri || '');
       setSpider(presetFilter.spider || 'all');
       setStatus(presetFilter.status || '');
+      setReferer(presetFilter.referer || '');
       setPage(1);
       onClearPreset?.();
     }

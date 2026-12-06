@@ -93,6 +93,24 @@ echo -e "${BLUE}============================================================${NC
 mkdir -p "${INSTALL_DIR}" "${DATA_DIR}"
 chmod 700 "${DATA_DIR}"
 
+# 自动记录安装时的当前 SSH 管理员客户端 IP，写入免死白名单防止误锁死自己
+if [[ -n "${SSH_CLIENT:-}" ]]; then
+  ADMIN_BOOT_IP="${SSH_CLIENT%% *}"
+  if [[ -n "${ADMIN_BOOT_IP}" ]]; then
+    echo "${ADMIN_BOOT_IP}" > "${DATA_DIR}/install_admin_ip"
+    chmod 600 "${DATA_DIR}/install_admin_ip"
+  fi
+fi
+
+# 若系统既无 ipset 也无 nft，静默尝试补齐 ipset 提升万级黑名单吞吐效率（离线失败不中断）
+if ! command -v ipset >/dev/null 2>&1 && ! command -v nft >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get install -y -qq ipset >/dev/null 2>&1 || true
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q ipset >/dev/null 2>&1 || true
+  fi
+fi
+
 # 自动检测服务器是否装有宝塔面板 (Baota Panel Compatibility Detection)
 BT_DETECTED="0"
 BT_PORT="8888"

@@ -11,6 +11,9 @@ import {
   Zap,
   Globe,
   ShieldAlert,
+  Cpu,
+  HardDrive,
+  Activity,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -282,6 +285,36 @@ export const OverviewPage: React.FC<{
         </MotionCard>
       )}
 
+      {/* Host CPU / Memory / Load / Disk Real-time Telemetry Strip (Feature D) */}
+      {data?.host_metrics && (
+        <div className="g-card px-5 py-3.5 grid grid-cols-2 lg:grid-cols-4 gap-4 text-xs tabular-nums">
+          <HostBarItem
+            icon={<Cpu className="w-3.5 h-3.5 text-gblue" />}
+            label="宿主机 CPU 使用率"
+            valText={`${(data.host_metrics.cpu_percent || 0).toFixed(1)}%`}
+            pct={data.host_metrics.cpu_percent || 0}
+          />
+          <HostBarItem
+            icon={<Activity className="w-3.5 h-3.5 text-ggreen" />}
+            label="宿主机物理内存"
+            valText={`${(data.host_metrics.mem_percent || 0).toFixed(1)}% (${formatNumber(data.host_metrics.mem_used_mb || 0)} / ${formatNumber(data.host_metrics.mem_total_mb || 0)} MB)`}
+            pct={data.host_metrics.mem_percent || 0}
+          />
+          <HostBarItem
+            icon={<Zap className="w-3.5 h-3.5 text-gyellow" />}
+            label="系统平均负载 (Load 1/5/15m)"
+            valText={`${(data.host_metrics.load1 || 0).toFixed(2)} / ${(data.host_metrics.load5 || 0).toFixed(2)} / ${(data.host_metrics.load15 || 0).toFixed(2)}`}
+            pct={Math.min(100, (data.host_metrics.load1 || 0) * 25)}
+          />
+          <HostBarItem
+            icon={<HardDrive className="w-3.5 h-3.5 text-gblue" />}
+            label="数据盘空间占用率"
+            valText={`${(data.host_metrics.disk_used_pct || 0).toFixed(1)}%`}
+            pct={data.host_metrics.disk_used_pct || 0}
+          />
+        </div>
+      )}
+
       {/* GA4 Selectable Primary KPI Strip + Trend Card */}
       <MotionCard index={1} className="overflow-hidden">
         <div className="grid grid-cols-2 lg:grid-cols-4 border-b border-gdivider">
@@ -456,5 +489,29 @@ const GeoRankCard: React.FC<{ index: number; title: string; items: any[]; onMore
         </div>
       )}
     </MotionCard>
+  );
+};
+
+const HostBarItem: React.FC<{
+  icon: React.ReactNode;
+  label: string;
+  valText: string;
+  pct: number;
+}> = ({ icon, label, valText, pct }) => {
+  const clamped = Math.max(0, Math.min(100, pct || 0));
+  const barColor = clamped >= 85 ? 'bg-gred' : clamped >= 65 ? 'bg-gyellow' : 'bg-gblue';
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1.5 text-gmuted">
+          {icon}
+          <span>{label}</span>
+        </span>
+        <span className="font-semibold text-gtext">{valText}</span>
+      </div>
+      <div className="h-1.5 bg-gsurface rounded-full overflow-hidden">
+        <div className={`h-full rounded-full transition-all duration-300 ${barColor}`} style={{ width: `${Math.max(2, clamped)}%` }} />
+      </div>
+    </div>
   );
 };

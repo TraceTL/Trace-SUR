@@ -3,7 +3,6 @@ package security
 import (
 	"fmt"
 	"net"
-	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -157,6 +156,14 @@ type Engine struct {
 	sslMu    sync.RWMutex
 	sslCache []model.SSLCertStatus
 
+	uptimeMu     sync.RWMutex
+	uptimeCache  []model.SiteHealthStatus
+	hostMu       sync.RWMutex
+	latestHost   model.HostResourceMetrics
+	prevCPUIdle  uint64
+	prevCPUTotal uint64
+	sshLogSource atomic.Value // string: "/var/log/auth.log" | "/var/log/secure" | "systemd-journald" | "inactive"
+
 	stopCh chan struct{}
 }
 
@@ -171,6 +178,7 @@ func NewEngine(store *storage.Engine, fw *firewall.Manager, locator *enricher.IP
 		ruleHits:   make(map[string]*customRuleCounter),
 		stopCh:     make(chan struct{}),
 	}
+	eng.sshLogSource.Store("detecting")
 	for _, raw := range verifiedSpiderCIDRs {
 		if _, n, err := net.ParseCIDR(raw); err == nil {
 			eng.spiderNets = append(eng.spiderNets, n)
@@ -179,6 +187,7 @@ func NewEngine(store *storage.Engine, fw *firewall.Manager, locator *enricher.IP
 	eng.ReloadRulesAndWhitelist()
 	go eng.networkAndSSHLoop()
 	go eng.sslInspectionLoop()
+	go eng.uptimeAndHostLoop()
 	return eng
 }
 
@@ -305,6 +314,16 @@ func (e *Engine) InspectEntry(ent *model.LogEntry) {
 		return
 	}
 
+	// Stage 1.B: Visual GeoIP Access Control (Feature B: block overseas / region blacklist / region allowlist + true spider exemption)
+	if e.evaluateGeoAccessControl(ent, settings) {
+		return
+	}
+
+	// Stage 1.C: Spoofed Fake Spider Detection & Optional Auto-Ban (Feature A)
+	if ent.SpiderVerified == -1 {
+		e.handleSpoofedSpider(ent, settings)
+	}
+
 	// Track 5xx availability spike alerting
 	if ent.Status >= 500 {
 		e.rateMu.Lock()
@@ -328,8 +347,9 @@ func (e *Engine) InspectEntry(ent *model.LogEntry) {
 	}
 
 	// Stage 2: CrowdSec Behavioral Token-Bucket CC Flood Engine
-	// Strip static resources & verified official search spiders to prevent false positives
-	if sec.EnableCCDetect && ent.IsPV && !e.isVerifiedSpiderIP(ent.RemoteIP) {
+	// Strip static resources & verified official search spiders (NEVER exempt spoofed fake spiders!)
+	isTrueSpider := ent.SpiderVerified == 1 || (ent.SpiderName == "" && e.isVerifiedSpiderIP(ent.RemoteIP))
+	if sec.EnableCCDetect && (ent.IsPV || ent.SpiderVerified == -1) && !isTrueSpider {
 		e.inspectCrowdSecCC(ent, settings)
 	}
 
@@ -357,9 +377,9 @@ func (e *Engine) evaluateCustomRules(ent *model.LogEntry, settings model.PanelSe
 		var fieldVal string
 		switch r.Field {
 		case "uri":
-			fieldVal = ent.Path
+			fieldVal = NormalizeAttackInput(ent.Path)
 		case "query":
-			fieldVal = queryPart
+			fieldVal = NormalizeAttackInput(queryPart)
 		case "ua":
 			fieldVal = ent.UserAgent
 		case "ip":
@@ -369,13 +389,13 @@ func (e *Engine) evaluateCustomRules(ent *model.LogEntry, settings model.PanelSe
 		case "method":
 			fieldVal = ent.Method
 		case "post_body":
-			fieldVal = ent.PostBody
+			fieldVal = NormalizeAttackInput(ent.PostBody)
 		case "country":
 			fieldVal = ent.Country
 		case "province":
 			fieldVal = ent.Province
 		default:
-			fieldVal = ent.URI
+			fieldVal = NormalizeAttackInput(ent.URI)
 		}
 
 		matched := matchOperator(fieldVal, r.Operator, r.Pattern, cr.regex)
@@ -634,11 +654,10 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 		}
 	}
 
-	decodedURI, err := url.QueryUnescape(ent.URI)
-	if err != nil {
-		decodedURI = ent.URI
-	}
-	combined := strings.ToLower(decodedURI + " " + ent.Referer + " " + ent.PostBody)
+	normURI := NormalizeAttackInput(ent.URI)
+	normRef := NormalizeAttackInput(ent.Referer)
+	normBody := NormalizeAttackInput(ent.PostBody)
+	combined := normURI + " " + normRef + " " + normBody
 
 	for _, rule := range crsRules {
 		for _, kw := range rule.keywords {
@@ -650,9 +669,9 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 					topSev = rule.severity
 					topLabel = rule.label
 					topRuleID = rule.id
-					sample := decodedURI
-					if ent.PostBody != "" && strings.Contains(strings.ToLower(ent.PostBody), kw) {
-						sample = "POST: " + ent.PostBody
+					sample := normURI
+					if normBody != "" && strings.Contains(normBody, kw) {
+						sample = "POST: " + normBody
 					}
 					topSnippet = fmt.Sprintf("[%s] %s", kw, truncateStr(sample, 160))
 				}
@@ -799,4 +818,133 @@ func maxIntVal(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// evaluateGeoAccessControl enforces SafeLine-style GeoIP regional blocking while optionally sparing verified SEO spiders.
+func (e *Engine) evaluateGeoAccessControl(ent *model.LogEntry, settings model.PanelSettings) bool {
+	sec := settings.Security
+	mode := strings.TrimSpace(sec.GeoBlockMode)
+	if mode == "" || mode == "off" {
+		return false
+	}
+	if ent.Country == "" || ent.Country == "本地网络" || ent.Country == "内网" {
+		return false
+	}
+	// Auto-exempt verified genuine search spiders (Googlebot/Bingbot/Baiduspider) so overseas block never hurts SEO!
+	if sec.GeoAllowSpiders && (ent.SpiderVerified == 1 || e.isVerifiedSpiderIP(ent.RemoteIP)) {
+		return false
+	}
+
+	shouldBlock := false
+	reasonDetail := ""
+
+	switch mode {
+	case "block_overseas":
+		if ent.Country != "中国" {
+			shouldBlock = true
+			reasonDetail = fmt.Sprintf("地域访问控制: 拦截境外访问来源 (%s)", ent.Country)
+		}
+	case "block_list":
+		for _, loc := range sec.GeoCountries {
+			loc = strings.TrimSpace(loc)
+			if loc != "" && (ent.Country == loc || ent.Province == loc) {
+				shouldBlock = true
+				reasonDetail = fmt.Sprintf("地域黑名单命中: %s", loc)
+				break
+			}
+		}
+	case "allow_list":
+		if len(sec.GeoCountries) > 0 {
+			allowed := false
+			for _, loc := range sec.GeoCountries {
+				loc = strings.TrimSpace(loc)
+				if loc != "" && (ent.Country == loc || ent.Province == loc) {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				shouldBlock = true
+				reasonDetail = fmt.Sprintf("地域白名单拦截: 非授权地区 (%s %s)", ent.Country, ent.Province)
+			}
+		}
+	}
+
+	if !shouldBlock {
+		return false
+	}
+
+	banned := false
+	if sec.AutoMitigate {
+		if _, err := e.fw.BlockIP(ent.RemoteIP, reasonDetail, ent.SiteID, "", sec.AutoBanDurationSec); err == nil {
+			banned = true
+		}
+	}
+
+	_ = e.store.RecordSecurityEvent(model.SecurityEvent{
+		Timestamp:      ent.Timestamp,
+		NodeID:         ent.NodeID,
+		SiteID:         ent.SiteID,
+		SiteName:       ent.Host,
+		Category:       "geo_block",
+		Severity:       "medium",
+		AttackLabel:    "地域访问控制拦截",
+		RuleID:         "GEO-ACCESS-CTRL",
+		AnomalyScore:   5,
+		ScoreBreakdown: reasonDetail,
+		SourceIP:       ent.RemoteIP,
+		Country:        ent.Country,
+		Province:       ent.Province,
+		City:           ent.City,
+		ISP:            ent.ISP,
+		Method:         ent.Method,
+		TargetURI:      ent.URI,
+		UserAgent:      ent.UserAgent,
+		PayloadSnippet: fmt.Sprintf("[%s · %s] %s %s", ent.Country, ent.Province, ent.Method, truncateStr(ent.URI, 120)),
+		AutoBanned:     banned,
+		HitCount:       1,
+	})
+	return true
+}
+
+// handleSpoofedSpider logs impersonated search engine bots and optionally blocks them on 80/443.
+func (e *Engine) handleSpoofedSpider(ent *model.LogEntry, settings model.PanelSettings) {
+	sec := settings.Security
+	banned := false
+	if sec.AutoBlockFakeSpider && sec.AutoMitigate {
+		if _, err := e.fw.BlockIP(
+			ent.RemoteIP,
+			fmt.Sprintf("伪装搜索引擎假蜘蛛拦截: 冒充 %s", ent.SpiderLabel),
+			ent.SiteID,
+			"",
+			sec.AutoBanDurationSec,
+		); err == nil {
+			banned = true
+		}
+	}
+	if sec.AutoBlockFakeSpider {
+		_ = e.store.RecordSecurityEvent(model.SecurityEvent{
+			Timestamp:      ent.Timestamp,
+			NodeID:         ent.NodeID,
+			SiteID:         ent.SiteID,
+			SiteName:       ent.Host,
+			Category:       "scanner",
+			Severity:       "medium",
+			AttackLabel:    "冒充搜索引擎假蜘蛛 (" + ent.SpiderLabel + ")",
+			RuleID:         "SPIDER-SPOOF-DETECT",
+			AnomalyScore:   5,
+			ScoreBreakdown: fmt.Sprintf("UA 宣称 %s，但来源 IP %s 未通过官方 CIDR 与 FCrDNS 反向解析核验", ent.SpiderName, ent.RemoteIP),
+			SourceIP:       ent.RemoteIP,
+			Country:        ent.Country,
+			Province:       ent.Province,
+			City:           ent.City,
+			ISP:            ent.ISP,
+			Method:         ent.Method,
+			TargetURI:      ent.URI,
+			UserAgent:      ent.UserAgent,
+			PayloadSnippet: "Fake UA: " + truncateStr(ent.UserAgent, 140),
+			AutoBanned:     banned,
+			HitCount:       1,
+		})
+	}
 }

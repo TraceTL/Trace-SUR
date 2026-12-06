@@ -2,12 +2,12 @@ package storage
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -84,13 +84,15 @@ func (r *realtimeRing) rate(nowSec int64) (qps float64, bps float64) {
 }
 
 func NewEngine(dataDir string) (*Engine, error) {
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, err
 	}
+	_ = os.Chmod(dataDir, 0700)
 	logsDir := filepath.Join(dataDir, "logs")
-	if err := os.MkdirAll(logsDir, 0755); err != nil {
+	if err := os.MkdirAll(logsDir, 0700); err != nil {
 		return nil, err
 	}
+	_ = os.Chmod(logsDir, 0700)
 
 	statsPath := filepath.Join(dataDir, "stats.db")
 	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(8000)&_pragma=cache_size(-32000)", filepath.ToSlash(statsPath))
@@ -120,6 +122,9 @@ func NewEngine(dataDir string) (*Engine, error) {
 
 	if err := e.initStatsSchema(); err != nil {
 		return nil, err
+	}
+	for _, sfx := range []string{"", "-wal", "-shm"} {
+		_ = os.Chmod(statsPath+sfx, 0600)
 	}
 	if err := e.loadOrInitSettings(); err != nil {
 		return nil, err
@@ -332,16 +337,44 @@ CREATE TABLE IF NOT EXISTS whitelist_entries (
 	source TEXT NOT NULL,
 	created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS daily_fake_spiders (
+	node_id TEXT NOT NULL,
+	site_id TEXT NOT NULL,
+	day_str TEXT NOT NULL,
+	ip TEXT NOT NULL,
+	claimed_name TEXT NOT NULL,
+	country TEXT NOT NULL,
+	province TEXT NOT NULL,
+	isp TEXT NOT NULL,
+	requests INTEGER NOT NULL DEFAULT 0,
+	last_seen INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (node_id, site_id, day_str, ip)
+);
+
+CREATE TABLE IF NOT EXISTS daily_referer_stats (
+	node_id TEXT NOT NULL,
+	site_id TEXT NOT NULL,
+	day_str TEXT NOT NULL,
+	ref_domain TEXT NOT NULL,
+	requests INTEGER NOT NULL DEFAULT 0,
+	bytes_sent INTEGER NOT NULL DEFAULT 0,
+	static_requests INTEGER NOT NULL DEFAULT 0,
+	static_bytes INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (node_id, site_id, day_str, ref_domain)
+);
 `
 	if _, err := e.statsDB.Exec(schema); err != nil {
 		return err
 	}
-	// Migrate existing security_events table columns safely on upgrade from v2.0.x
+	// Migrate existing tables safely on upgrade from v2.0.x / v2.1.x
 	for _, colDDL := range []string{
 		`ALTER TABLE security_events ADD COLUMN rule_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE security_events ADD COLUMN anomaly_score INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE security_events ADD COLUMN score_breakdown TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE security_events ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE daily_spider_stats ADD COLUMN verified_requests INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE daily_spider_stats ADD COLUMN fake_requests INTEGER NOT NULL DEFAULT 0`,
 	} {
 		_, _ = e.statsDB.Exec(colDDL)
 	}
@@ -385,9 +418,16 @@ func DefaultSecurityPolicy() model.SecurityPolicy {
 		AutoBanDurationSec:  3600,
 		WAFAutoBanHits:      5,
 		EnableSSHGuard:      true,
+		EnableSSHPortBlock:  false,
 		SSHMaxFails:         5,
 		SSLWarnDays:         14,
 		DefendedRegion:      "北京",
+		GeoBlockMode:        "off",
+		GeoCountries:        []string{},
+		GeoAllowSpiders:     true,
+		AutoBlockFakeSpider: false,
+		EnableUptimeCheck:   true,
+		TamperKeywords:      []string{"澳门新葡京", "博彩", "六合彩", "时时彩", "真人荷官", "黄色视频"},
 	}
 }
 
@@ -422,9 +462,21 @@ func DefaultFilterRule() model.FilterRule {
 	}
 }
 
-func HashPassword(pw string) string {
-	sum := sha256.Sum256([]byte("tl_panel_salt_v1:" + pw))
-	return hex.EncodeToString(sum[:])
+func extractRefererDomain(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "-" {
+		return "(direct)"
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		if !strings.Contains(raw, "://") {
+			if u2, err2 := url.Parse("http://" + raw); err2 == nil && u2.Host != "" {
+				return strings.ToLower(strings.Split(u2.Host, ":")[0])
+			}
+		}
+		return "(direct)"
+	}
+	return strings.ToLower(strings.Split(u.Host, ":")[0])
 }
 
 func RandomHex(bytesLen int) string {
@@ -465,12 +517,15 @@ func (e *Engine) loadOrInitSettings() error {
 				s.Security.WAFScoreThreshold = 5
 				s.Security.EnableCMSExclusions = true
 			}
-			if s.Webhook.CooldownSec <= 0 {
-				s.Webhook = DefaultWebhookConfig()
+			if s.Security.GeoBlockMode == "" {
+				s.Security.GeoBlockMode = "off"
+				s.Security.GeoAllowSpiders = true
+				s.Security.EnableUptimeCheck = true
 			}
-			if s.Update.Repo == "" {
-				s.Update.Repo = "TraceTL/Trace-SUR"
+			if len(s.Security.TamperKeywords) == 0 {
+				s.Security.TamperKeywords = []string{"澳门新葡京", "博彩", "六合彩", "时时彩", "真人荷官", "黄色视频"}
 			}
+			s.Update.Repo = "TraceTL/Trace-SUR"
 			e.syncLegacyWhitelistIPs(s.WhitelistIPs)
 			e.cfgMu.Lock()
 			e.settings = s
@@ -693,6 +748,9 @@ CREATE INDEX IF NOT EXISTS idx_logs_spider_ts ON access_logs(spider, ts DESC);
 		_ = db.Close()
 		return nil, err
 	}
+	for _, sfx := range []string{"", "-wal", "-shm"} {
+		_ = os.Chmod(shardPath+sfx, 0600)
+	}
 	e.shards[dayStr] = db
 	return db, nil
 }
@@ -860,10 +918,24 @@ func (e *Engine) flushBatch(entries []*model.LogEntry) {
 
 	type spKey struct{ nodeID, siteID, dayStr, name string }
 	type spAgg struct {
-		label                    string
-		req, bytes, s2, s3, s4, s5 int64
+		label                               string
+		req, verReq, fakeReq, bytes         int64
+		s2, s3, s4, s5                      int64
 	}
 	spMap := make(map[spKey]*spAgg)
+
+	type fakeSpKey struct{ nodeID, siteID, dayStr, ip string }
+	type fakeSpAgg struct {
+		claimed, country, province, isp string
+		req, lastSeen                   int64
+	}
+	fakeSpMap := make(map[fakeSpKey]*fakeSpAgg)
+
+	type refKey struct{ nodeID, siteID, dayStr, domain string }
+	type refAgg struct {
+		req, bytes, staticReq, staticBytes int64
+	}
+	refMap := make(map[refKey]*refAgg)
 
 	type hSpKey struct {
 		nodeID, siteID string
@@ -971,7 +1043,7 @@ func (e *Engine) flushBatch(entries []*model.LogEntry) {
 			ua.maxLat = ent.RequestTimeMs
 		}
 
-		// Spider rollup
+		// Spider rollup (with true vs fake spider accounting)
 		if ent.SpiderName != "" {
 			sk := spKey{ent.NodeID, ent.SiteID, dayStr, ent.SpiderName}
 			sa := spMap[sk]
@@ -980,6 +1052,24 @@ func (e *Engine) flushBatch(entries []*model.LogEntry) {
 				spMap[sk] = sa
 			}
 			sa.req++
+			if ent.SpiderVerified == -1 {
+				sa.fakeReq++
+				fk := fakeSpKey{ent.NodeID, ent.SiteID, dayStr, ent.RemoteIP}
+				fa := fakeSpMap[fk]
+				if fa == nil {
+					fa = &fakeSpAgg{
+						claimed: ent.SpiderLabel, country: ent.Country,
+						province: ent.Province, isp: ent.ISP,
+					}
+					fakeSpMap[fk] = fa
+				}
+				fa.req++
+				if ent.Timestamp > fa.lastSeen {
+					fa.lastSeen = ent.Timestamp
+				}
+			} else {
+				sa.verReq++
+			}
 			sa.bytes += ent.BytesSent
 			switch {
 			case ent.Status >= 200 && ent.Status < 300:
@@ -992,6 +1082,21 @@ func (e *Engine) flushBatch(entries []*model.LogEntry) {
 				sa.s5++
 			}
 			hSpMap[hSpKey{ent.NodeID, ent.SiteID, hourTS, ent.SpiderName}]++
+		}
+
+		// Referer & Hotlink rollup
+		refDom := extractRefererDomain(ent.Referer)
+		rk := refKey{ent.NodeID, ent.SiteID, dayStr, refDom}
+		ra := refMap[rk]
+		if ra == nil {
+			ra = &refAgg{}
+			refMap[rk] = ra
+		}
+		ra.req++
+		ra.bytes += ent.BytesSent
+		if !ent.IsPV {
+			ra.staticReq++
+			ra.staticBytes += ent.BytesSent
 		}
 
 		// Client rollup (Device, OS, Browser)
@@ -1057,12 +1162,35 @@ func (e *Engine) flushBatch(entries []*model.LogEntry) {
 
 	for k, a := range spMap {
 		_, _ = tx.Exec(`INSERT INTO daily_spider_stats (
-			node_id, site_id, day_str, spider_name, spider_label, requests, bytes_sent, s2xx, s3xx, s4xx, s5xx
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+			node_id, site_id, day_str, spider_name, spider_label, requests, verified_requests, fake_requests, bytes_sent, s2xx, s3xx, s4xx, s5xx
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(node_id, site_id, day_str, spider_name) DO UPDATE SET
-			requests=requests+excluded.requests, bytes_sent=bytes_sent+excluded.bytes_sent,
+			requests=requests+excluded.requests,
+			verified_requests=verified_requests+excluded.verified_requests,
+			fake_requests=fake_requests+excluded.fake_requests,
+			bytes_sent=bytes_sent+excluded.bytes_sent,
 			s2xx=s2xx+excluded.s2xx, s3xx=s3xx+excluded.s3xx, s4xx=s4xx+excluded.s4xx, s5xx=s5xx+excluded.s5xx`,
-			k.nodeID, k.siteID, k.dayStr, k.name, a.label, a.req, a.bytes, a.s2, a.s3, a.s4, a.s5)
+			k.nodeID, k.siteID, k.dayStr, k.name, a.label, a.req, a.verReq, a.fakeReq, a.bytes, a.s2, a.s3, a.s4, a.s5)
+	}
+
+	for k, a := range fakeSpMap {
+		_, _ = tx.Exec(`INSERT INTO daily_fake_spiders (
+			node_id, site_id, day_str, ip, claimed_name, country, province, isp, requests, last_seen
+		) VALUES (?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(node_id, site_id, day_str, ip) DO UPDATE SET
+			requests=requests+excluded.requests,
+			last_seen=CASE WHEN excluded.last_seen > last_seen THEN excluded.last_seen ELSE last_seen END`,
+			k.nodeID, k.siteID, k.dayStr, k.ip, a.claimed, a.country, a.province, a.isp, a.req, a.lastSeen)
+	}
+
+	for k, a := range refMap {
+		_, _ = tx.Exec(`INSERT INTO daily_referer_stats (
+			node_id, site_id, day_str, ref_domain, requests, bytes_sent, static_requests, static_bytes
+		) VALUES (?,?,?,?,?,?,?,?)
+		ON CONFLICT(node_id, site_id, day_str, ref_domain) DO UPDATE SET
+			requests=requests+excluded.requests, bytes_sent=bytes_sent+excluded.bytes_sent,
+			static_requests=static_requests+excluded.static_requests, static_bytes=static_bytes+excluded.static_bytes`,
+			k.nodeID, k.siteID, k.dayStr, k.domain, a.req, a.bytes, a.staticReq, a.staticBytes)
 	}
 
 	for k, cnt := range hSpMap {

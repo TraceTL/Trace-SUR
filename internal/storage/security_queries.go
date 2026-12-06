@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -504,4 +505,166 @@ func (e *Engine) GetAttackPosture(siteID string, startTS, endTS int64) map[strin
 		"flylines":        flylines,
 		"defended_region": e.GetSettings().Security.DefendedRegion,
 	}
+}
+
+// IsIPWhitelisted checks both exact IP and CIDR ranges in whitelist_entries plus legacy WhitelistIPs.
+func (e *Engine) IsIPWhitelisted(targetIP string) bool {
+	targetIP = strings.TrimSpace(targetIP)
+	if targetIP == "" {
+		return false
+	}
+	parsed := net.ParseIP(targetIP)
+	entries, _ := e.ListWhitelistEntries("ip")
+	for _, it := range entries {
+		v := strings.TrimSpace(it.Value)
+		if v == targetIP {
+			return true
+		}
+		if parsed != nil && strings.Contains(v, "/") {
+			if _, cidr, err := net.ParseCIDR(v); err == nil && cidr.Contains(parsed) {
+				return true
+			}
+		}
+	}
+	for _, wl := range e.GetSettings().WhitelistIPs {
+		wl = strings.TrimSpace(wl)
+		if wl == targetIP {
+			return true
+		}
+		if parsed != nil && strings.Contains(wl, "/") {
+			if _, cidr, err := net.ParseCIDR(wl); err == nil && cidr.Contains(parsed) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// GetFakeSpiderIPs returns top IPs spoofing search engine spider User-Agents without matching official CIDRs/FCrDNS.
+func (e *Engine) GetFakeSpiderIPs(nodeID, siteID string, startTS, endTS int64, limit int) []model.FakeSpiderRecord {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	whereClause, baseArgs := buildSiteWhere(nodeID, siteID)
+	sDay, eDay := dayRangeStrings(startTS, endTS)
+	q := fmt.Sprintf(`
+		SELECT ip, MAX(claimed_name), MAX(country), MAX(province), MAX(isp), SUM(requests), MAX(last_seen)
+		FROM daily_fake_spiders
+		WHERE %s AND day_str >= ? AND day_str <= ?
+		GROUP BY ip ORDER BY SUM(requests) DESC LIMIT ?`, whereClause)
+	args := append(append([]any{}, baseArgs...), sDay, eDay, limit)
+	rows, err := e.statsDB.Query(q, args...)
+	if err != nil {
+		return []model.FakeSpiderRecord{}
+	}
+	defer rows.Close()
+
+	blockedSet := e.GetBlockedIPSet()
+	var out []model.FakeSpiderRecord
+	for rows.Next() {
+		var r model.FakeSpiderRecord
+		if rows.Scan(&r.IP, &r.ClaimedName, &r.Country, &r.Province, &r.ISP, &r.Requests, &r.LastSeen) == nil {
+			r.IsBlocked = blockedSet[r.IP]
+			out = append(out, r)
+		}
+	}
+	if out == nil {
+		out = []model.FakeSpiderRecord{}
+	}
+	return out
+}
+
+// GetRefererStats returns traffic source domains & flags external static-asset bandwidth hotlinkers.
+func (e *Engine) GetRefererStats(nodeID, siteID string, startTS, endTS int64, limit int) []model.RefererStat {
+	if limit <= 0 || limit > 200 {
+		limit = 80
+	}
+	whereClause, baseArgs := buildSiteWhere(nodeID, siteID)
+	sDay, eDay := dayRangeStrings(startTS, endTS)
+	q := fmt.Sprintf(`
+		SELECT ref_domain, SUM(requests), SUM(bytes_sent), SUM(static_requests), SUM(static_bytes)
+		FROM daily_referer_stats
+		WHERE %s AND day_str >= ? AND day_str <= ?
+		GROUP BY ref_domain ORDER BY SUM(bytes_sent) DESC, SUM(requests) DESC LIMIT ?`, whereClause)
+	args := append(append([]any{}, baseArgs...), sDay, eDay, limit)
+	rows, err := e.statsDB.Query(q, args...)
+	if err != nil {
+		return []model.RefererStat{}
+	}
+	defer rows.Close()
+
+	// Collect self-hosted site domains so self-referrals are never marked as hotlinkers
+	ownDomains := map[string]bool{"localhost": true, "127.0.0.1": true}
+	if sites, err := e.ListSites(); err == nil {
+		for _, s := range sites {
+			ownDomains[strings.ToLower(s.Name)] = true
+			for _, d := range s.Domains {
+				ownDomains[strings.ToLower(strings.TrimPrefix(d, "*."))] = true
+			}
+		}
+	}
+
+	var list []model.RefererStat
+	var totalReq int64
+	for rows.Next() {
+		var st model.RefererStat
+		if rows.Scan(&st.Domain, &st.Requests, &st.BytesSent, &st.StaticRequests, &st.StaticBytes) == nil {
+			totalReq += st.Requests
+			st.Category = classifyRefererDomain(st.Domain, ownDomains)
+			if st.Category == "external" && st.Requests >= 5 && st.StaticBytes > 0 &&
+				(float64(st.StaticRequests)/float64(st.Requests) >= 0.7 || float64(st.StaticBytes)/float64(maxInt64(1, st.BytesSent)) >= 0.75) {
+				st.IsHotlinkSuspect = true
+			}
+			list = append(list, st)
+		}
+	}
+	for i := range list {
+		if totalReq > 0 {
+			list[i].Percentage = float64(list[i].Requests) * 100.0 / float64(totalReq)
+		}
+	}
+	if list == nil {
+		list = []model.RefererStat{}
+	}
+	return list
+}
+
+func classifyRefererDomain(dom string, own map[string]bool) string {
+	if dom == "" || dom == "(direct)" {
+		return "direct"
+	}
+	if own[dom] {
+		return "internal"
+	}
+	for ownDom := range own {
+		if len(ownDom) > 3 && strings.HasSuffix(dom, "."+ownDom) {
+			return "internal"
+		}
+	}
+	searchSuffixes := []string{
+		"baidu.com", "google.com", "google.com.hk", "bing.com", "cn.bing.com",
+		"so.com", "sogou.com", "sm.cn", "toutiao.com", "yahoo.com", "duckduckgo.com", "yandex.ru",
+	}
+	for _, s := range searchSuffixes {
+		if dom == s || strings.HasSuffix(dom, "."+s) {
+			return "search"
+		}
+	}
+	socialSuffixes := []string{
+		"qq.com", "weixin.qq.com", "weibo.com", "zhihu.com", "bilibili.com",
+		"douyin.com", "xiaohongshu.com", "github.com", "v2ex.com", "linux.do", "x.com", "t.co",
+	}
+	for _, s := range socialSuffixes {
+		if dom == s || strings.HasSuffix(dom, "."+s) {
+			return "social"
+		}
+	}
+	return "external"
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
 }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"regexp"
 	"runtime"
 	"sort"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"trace-panel/internal/baota"
 	"trace-panel/internal/model"
 )
 
@@ -272,15 +274,26 @@ func (e *Engine) watchSSHAuthLog() {
 			break
 		}
 	}
+
+	// Modern Debian 12 / Ubuntu 24.04+ fallback: stream systemd-journald when rsyslog flat files are absent
 	if logPath == "" {
+		if runtime.GOOS == "linux" {
+			if jBin, err := exec.LookPath("journalctl"); err == nil && jBin != "" {
+				e.watchSSHJournald(jBin)
+				return
+			}
+		}
+		e.sshLogSource.Store("inactive")
 		return
 	}
 
 	f, err := os.Open(logPath)
 	if err != nil {
+		e.sshLogSource.Store("inactive")
 		return
 	}
 	defer f.Close()
+	e.sshLogSource.Store(logPath)
 	_, _ = f.Seek(0, io.SeekEnd)
 	reader := bufio.NewReader(f)
 
@@ -294,74 +307,137 @@ func (e *Engine) watchSSHAuthLog() {
 		default:
 			line, readErr := reader.ReadString('\n')
 			if len(line) > 0 {
-				settings := e.store.GetSettings()
-				if settings.Security.EnableSSHGuard {
-					if m := sshFailRegex.FindStringSubmatch(line); len(m) == 3 {
-						user := m[1]
-						ip := m[2]
-						if e.isWhitelisted(ip, "") {
-							continue
-						}
-						now := time.Now().Unix()
-						curWin := now / 300
-						if windowSlot != curWin {
-							windowSlot = curWin
-							failCounts = make(map[string]int)
-						}
-						failCounts[ip]++
-						cnt := failCounts[ip]
-
-						geo := e.locator.Lookup(ip)
-						maxFails := settings.Security.SSHMaxFails
-						if maxFails <= 0 {
-							maxFails = 5
-						}
-						banned := false
-						if settings.Security.AutoMitigate && cnt >= maxFails {
-							if _, bErr := e.fw.BlockIP(ip, fmt.Sprintf("自动防御: SSH 暴力破解 (%s 失败 %d 次)", user, cnt), "host", "", settings.Security.AutoBanDurationSec); bErr == nil {
-								banned = true
-							}
-						}
-
-						_ = e.store.RecordSecurityEvent(model.SecurityEvent{
-							Timestamp:      now,
-							NodeID:         "local",
-							SiteID:         "host",
-							SiteName:       "宿主机 SSH",
-							Category:       "ssh_brute",
-							Severity:       "high",
-							AttackLabel:    "SSH 暴力破解猜解",
-							RuleID:         "SSH-BRUTE-GUARD",
-							AnomalyScore:   cnt * 2,
-							ScoreBreakdown: fmt.Sprintf("监听系统安全日志: 账号 [%s] 5分钟内连续密码校验失败 %d 次", user, cnt),
-							SourceIP:       ip,
-							Country:        geo.Country,
-							Province:       geo.Province,
-							City:           geo.City,
-							ISP:            geo.ISP,
-							Method:         "SSH",
-							TargetURI:      "sshd://login",
-							PayloadSnippet: fmt.Sprintf("尝试登录账号 [%s] 失败 (5分钟内第 %d 次)", user, cnt),
-							AutoBanned:     banned,
-							HitCount:       1,
-						})
-
-						if banned && settings.Webhook.OnSSHBrute {
-							e.webhook.NotifyIfAllowed(
-								settings.Webhook,
-								"ssh_"+ip,
-								"服务器 SSH 暴力破解已自动封禁",
-								fmt.Sprintf("- **攻击源 IP**: `%s` (%s %s %s)\n- **尝试爆破账号**: `%s`\n- **累计失败次数**: %d 次\n- **处置动作**: 已下发内核防火墙自动拉黑",
-									ip, geo.Country, geo.Province, geo.ISP, user, cnt),
-							)
-						}
-					}
-				}
+				e.processSSHLogLine(line, failCounts, &windowSlot)
 			}
 			if readErr != nil {
 				time.Sleep(1 * time.Second)
 			}
 		}
+	}
+}
+
+func (e *Engine) watchSSHJournald(journalBin string) {
+	e.sshLogSource.Store("systemd-journald")
+	failCounts := make(map[string]int)
+	var windowSlot int64
+
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		default:
+		}
+		cmd := exec.Command(journalBin, "-f", "-n", "0", "-u", "ssh", "-u", "sshd", "-o", "cat")
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			time.Sleep(5 * time.Second)
+			continue
+		}
+		if err := cmd.Start(); err != nil {
+			time.Sleep(5 * time.Second)
+			continue
+		}
+
+		doneCh := make(chan struct{})
+		go func() {
+			select {
+			case <-e.stopCh:
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+			case <-doneCh:
+			}
+		}()
+
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			e.processSSHLogLine(sc.Text(), failCounts, &windowSlot)
+		}
+		close(doneCh)
+		_ = cmd.Wait()
+		time.Sleep(2 * time.Second)
+	}
+}
+
+func (e *Engine) processSSHLogLine(line string, failCounts map[string]int, windowSlot *int64) {
+	settings := e.store.GetSettings()
+	if !settings.Security.EnableSSHGuard {
+		return
+	}
+	m := sshFailRegex.FindStringSubmatch(line)
+	if len(m) != 3 {
+		return
+	}
+	user := m[1]
+	ip := m[2]
+	if e.isWhitelisted(ip, "") {
+		return
+	}
+	now := time.Now().Unix()
+	curWin := now / 300
+	if *windowSlot != curWin {
+		*windowSlot = curWin
+		for k := range failCounts {
+			delete(failCounts, k)
+		}
+	}
+	failCounts[ip]++
+	cnt := failCounts[ip]
+
+	geo := e.locator.Lookup(ip)
+	maxFails := settings.Security.SSHMaxFails
+	if maxFails <= 0 {
+		maxFails = 5
+	}
+	banned := false
+	actionNote := "仅审计告警"
+	if settings.Security.AutoMitigate && cnt >= maxFails {
+		reason := fmt.Sprintf("自动防御: SSH 暴力破解 (%s 失败 %d 次)", user, cnt)
+		if settings.Security.EnableSSHPortBlock {
+			btEnv := baota.DetectEnv(settings.BaotaCompatMode, 0)
+			if _, bErr := e.fw.BlockSSH(ip, reason, btEnv.SSHPort, settings.Security.AutoBanDurationSec); bErr == nil {
+				banned = true
+				actionNote = fmt.Sprintf("已由独立 SSH 监狱限时封禁端口 %d", btEnv.SSHPort)
+			}
+		} else {
+			if _, bErr := e.fw.BlockIP(ip, reason, "host", "", settings.Security.AutoBanDurationSec); bErr == nil {
+				banned = true
+				actionNote = "已封禁 Web 80/443 端口 (SSH 独立封禁未开启)"
+			}
+		}
+	}
+
+	_ = e.store.RecordSecurityEvent(model.SecurityEvent{
+		Timestamp:      now,
+		NodeID:         "local",
+		SiteID:         "host",
+		SiteName:       "宿主机 SSH",
+		Category:       "ssh_brute",
+		Severity:       "high",
+		AttackLabel:    "SSH 暴力破解猜解",
+		RuleID:         "SSH-BRUTE-GUARD",
+		AnomalyScore:   cnt * 2,
+		ScoreBreakdown: fmt.Sprintf("监听系统安全日志 (%v): 账号 [%s] 5分钟内连续密码校验失败 %d 次 · %s", e.sshLogSource.Load(), user, cnt, actionNote),
+		SourceIP:       ip,
+		Country:        geo.Country,
+		Province:       geo.Province,
+		City:           geo.City,
+		ISP:            geo.ISP,
+		Method:         "SSH",
+		TargetURI:      "sshd://login",
+		PayloadSnippet: fmt.Sprintf("尝试登录账号 [%s] 失败 (5分钟内第 %d 次)", user, cnt),
+		AutoBanned:     banned,
+		HitCount:       1,
+	})
+
+	if banned && settings.Webhook.OnSSHBrute {
+		e.webhook.NotifyIfAllowed(
+			settings.Webhook,
+			"ssh_"+ip,
+			"服务器 SSH 暴力破解已自动联动拦截",
+			fmt.Sprintf("- **攻击源 IP**: `%s` (%s %s %s)\n- **尝试爆破账号**: `%s`\n- **累计失败次数**: %d 次\n- **处置动作**: %s",
+				ip, geo.Country, geo.Province, geo.ISP, user, cnt, actionNote),
+		)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -27,7 +28,7 @@ import (
 	"trace-panel/internal/updater"
 )
 
-const PanelVersion = "2.1.0"
+const PanelVersion = "2.2.0"
 
 type Server struct {
 	store     *storage.Engine
@@ -65,6 +66,8 @@ func NewServer(
 
 func writeJSON(w http.ResponseWriter, code int, data any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(data)
 }
@@ -145,10 +148,39 @@ func (s *Server) hasEntranceAccess(r *http.Request) bool {
 	return false
 }
 
+func checkCSRF(r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+		return true
+	}
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		return false
+	}
+	if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" && orig != "null" {
+		u, err := url.Parse(orig)
+		if err != nil || (r.Host != "" && !strings.EqualFold(u.Host, r.Host)) {
+			return false
+		}
+	}
+	if r.Header.Get("X-Trace-Requested-With") != "" {
+		return true
+	}
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.HasPrefix(ct, "application/x-www-form-urlencoded") ||
+		strings.HasPrefix(ct, "multipart/form-data") ||
+		strings.HasPrefix(ct, "text/plain") {
+		return false
+	}
+	return true
+}
+
 func (s *Server) authRequired(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := s.currentAuthUser(r); !ok {
 			writeError(w, http.StatusUnauthorized, "登录会话已失效，请重新登录")
+			return
+		}
+		if !checkCSRF(r) {
+			writeError(w, http.StatusForbidden, "安全拦截：跨站请求伪造 (CSRF) 校验未通过")
 			return
 		}
 		next(w, r)
@@ -178,6 +210,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/sites/sync-filter", s.authRequired(s.handleSyncGlobalFilter))
 
 	mux.HandleFunc("GET /api/v1/spiders", s.authRequired(s.handleSpiders))
+	mux.HandleFunc("GET /api/v1/referers", s.authRequired(s.handleReferers))
 	mux.HandleFunc("GET /api/v1/clients", s.authRequired(s.handleClients))
 	mux.HandleFunc("GET /api/v1/ips", s.authRequired(s.handleIPs))
 	mux.HandleFunc("GET /api/v1/uris", s.authRequired(s.handleURIs))
@@ -198,6 +231,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/security/rules/{id}", s.authRequired(s.handleDeleteCustomRule))
 	mux.HandleFunc("GET /api/v1/security/ssl", s.authRequired(s.handleGetSSLStatus))
 	mux.HandleFunc("POST /api/v1/security/ssl/scan", s.authRequired(s.handleRunSSLScan))
+	mux.HandleFunc("GET /api/v1/security/uptime", s.authRequired(s.handleGetUptimeStatus))
+	mux.HandleFunc("POST /api/v1/security/uptime/scan", s.authRequired(s.handleRunUptimeScan))
 	mux.HandleFunc("GET /api/v1/baota/status", s.authRequired(s.handleBaotaStatus))
 	mux.HandleFunc("POST /api/v1/baota/cdn-realip", s.authRequired(s.handleBaotaCDNRealIP))
 
@@ -216,6 +251,7 @@ func (s *Server) Handler() http.Handler {
 	// System, Settings, Webhook & Storage
 	mux.HandleFunc("GET /api/v1/settings", s.authRequired(s.handleGetSettings))
 	mux.HandleFunc("PUT /api/v1/settings", s.authRequired(s.handleUpdateSettings))
+	mux.HandleFunc("POST /api/v1/settings/tls-selfsign", s.authRequired(s.handleGenerateSelfSignedTLS))
 	mux.HandleFunc("POST /api/v1/settings/smtp-test", s.authRequired(s.handleTestSMTP))
 	mux.HandleFunc("POST /api/v1/settings/webhook-test", s.authRequired(s.handleTestWebhook))
 	mux.HandleFunc("GET /api/v1/system/status", s.authRequired(s.handleSystemStatus))
@@ -337,6 +373,7 @@ func (s *Server) handleInitialSetup(w http.ResponseWriter, r *http.Request) {
 
 	settings.AdminUser = uname
 	settings.PasswordHash = storage.HashPassword(req.Password)
+	settings.JWTSecret = storage.RandomHex(32)
 	settings.Initialized = true
 	if strings.TrimSpace(req.DefendedRegion) != "" {
 		settings.Security.DefendedRegion = strings.TrimSpace(req.DefendedRegion)
@@ -348,6 +385,9 @@ func (s *Server) handleInitialSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if s.fw != nil {
+		s.fw.ProtectAdminIP(getRequestClientIP(r))
+	}
 
 	token := signJWT(settings.AdminUser, settings.JWTSecret, 7*24*time.Hour)
 	http.SetCookie(w, &http.Cookie{
@@ -355,6 +395,7 @@ func (s *Server) handleInitialSetup(w http.ResponseWriter, r *http.Request) {
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   r.TLS != nil,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   7 * 86400,
 	})
@@ -385,10 +426,18 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	settings := s.store.GetSettings()
-	if strings.TrimSpace(req.Username) != settings.AdminUser || storage.HashPassword(req.Password) != settings.PasswordHash {
+	pwOK, needsUpgrade := storage.VerifyPassword(req.Password, settings.PasswordHash)
+	if strings.TrimSpace(req.Username) != settings.AdminUser || !pwOK {
 		s.limiter.recordFail(clientIP)
 		writeError(w, http.StatusUnauthorized, "账号或密码错误")
 		return
+	}
+	if needsUpgrade {
+		settings.PasswordHash = storage.HashPassword(req.Password)
+		_ = s.store.SaveSettings(settings)
+	}
+	if s.fw != nil {
+		s.fw.ProtectAdminIP(clientIP)
 	}
 
 	s.limiter.reset(clientIP)
@@ -398,6 +447,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   r.TLS != nil,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   7 * 86400,
 	})
@@ -431,7 +481,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	settings := s.store.GetSettings()
-	if storage.HashPassword(req.OldPassword) != settings.PasswordHash {
+	if ok, _ := storage.VerifyPassword(req.OldPassword, settings.PasswordHash); !ok {
 		writeError(w, http.StatusBadRequest, "当前原密码不正确")
 		return
 	}
@@ -487,6 +537,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if s.sec != nil && ov != nil {
+		hm := s.sec.GetHostMetrics()
+		ov.HostMetrics = &hm
+	}
 	writeJSON(w, http.StatusOK, ov)
 }
 
@@ -511,8 +565,17 @@ func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 	}
 	site.Name = strings.TrimSpace(site.Name)
 	site.AccessLogPath = strings.TrimSpace(site.AccessLogPath)
+	site.ErrorLogPath = strings.TrimSpace(site.ErrorLogPath)
 	if site.Name == "" || site.AccessLogPath == "" {
 		writeError(w, http.StatusBadRequest, "站点名称与 access.log 日志路径不能为空")
+		return
+	}
+	if err := storage.ValidateSafeLogPath(site.AccessLogPath); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := storage.ValidateSafeLogPath(site.ErrorLogPath); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if len(site.Domains) == 0 {
@@ -547,6 +610,14 @@ func (s *Server) handleUpdateSite(w http.ResponseWriter, r *http.Request) {
 	existing.Domains = patch.Domains
 	existing.AccessLogPath = strings.TrimSpace(patch.AccessLogPath)
 	existing.ErrorLogPath = strings.TrimSpace(patch.ErrorLogPath)
+	if err := storage.ValidateSafeLogPath(existing.AccessLogPath); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := storage.ValidateSafeLogPath(existing.ErrorLogPath); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	existing.Enabled = patch.Enabled
 	existing.UseCustomFilter = patch.UseCustomFilter
 	existing.CustomFilter = patch.CustomFilter
@@ -614,15 +685,27 @@ func (s *Server) handleSyncGlobalFilter(w http.ResponseWriter, _ *http.Request) 
 func (s *Server) handleSpiders(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	startTS, endTS := parseTimeRange(r)
-	list, series, buckets := s.store.GetSpiderStats(q.Get("node_id"), q.Get("site_id"), startTS, endTS)
+	nodeID := q.Get("node_id")
+	siteID := q.Get("site_id")
+	list, series, buckets := s.store.GetSpiderStats(nodeID, siteID, startTS, endTS)
 	if list == nil {
 		list = []model.SpiderStat{}
 	}
+	fakeIPs := s.store.GetFakeSpiderIPs(nodeID, siteID, startTS, endTS, 50)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"items":   list,
-		"series":  series,
-		"buckets": buckets,
+		"items":    list,
+		"series":   series,
+		"buckets":  buckets,
+		"fake_ips": fakeIPs,
 	})
+}
+
+func (s *Server) handleReferers(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	startTS, endTS := parseTimeRange(r)
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	items := s.store.GetRefererStats(q.Get("node_id"), q.Get("site_id"), startTS, endTS, limit)
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (s *Server) handleClients(w http.ResponseWriter, r *http.Request) {
@@ -742,6 +825,9 @@ func (s *Server) handleErrors(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if errLogPath != "" && storage.ValidateSafeLogPath(errLogPath) != nil {
+		errLogPath = ""
+	}
 	errLines, _ := collector.ReadRecentErrorLogs(errLogPath, q.Get("level"), q.Get("keyword"), 150)
 
 	var trend []model.TrendPoint
@@ -786,6 +872,7 @@ func (s *Server) handleSecurityPosture(w http.ResponseWriter, r *http.Request) {
 	posture := s.store.GetAttackPosture(siteID, startTS, endTS)
 	if s.sec != nil {
 		posture["network"] = s.sec.GetNetworkTelemetry()
+		posture["host_metrics"] = s.sec.GetHostMetrics()
 	}
 	qps, bps := s.store.GetRealtimeRate(siteID)
 	posture["realtime_qps"] = qps
@@ -986,6 +1073,28 @@ func (s *Server) handleRunSSLScan(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
+func (s *Server) handleGetUptimeStatus(w http.ResponseWriter, _ *http.Request) {
+	var items []model.SiteHealthStatus
+	if s.sec != nil {
+		items = s.sec.GetUptimeStatuses()
+	}
+	if items == nil {
+		items = []model.SiteHealthStatus{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleRunUptimeScan(w http.ResponseWriter, _ *http.Request) {
+	var items []model.SiteHealthStatus
+	if s.sec != nil {
+		items = s.sec.RunUptimeInspection()
+	}
+	if items == nil {
+		items = []model.SiteHealthStatus{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
 func (s *Server) handleListBlocks(w http.ResponseWriter, _ *http.Request) {
 	items, err := s.store.ListBlockedIPs()
 	if err != nil {
@@ -1127,6 +1236,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	cur := s.store.GetSettings()
 	cur.BrandName = "Trace"
 	cur.BaotaCompatMode = incoming.BaotaCompatMode
+	cur.BindLocalOnly = incoming.BindLocalOnly
 	cur.CustomCDNBlocks = incoming.CustomCDNBlocks
 	cur.GlobalFilter = incoming.GlobalFilter
 	cur.WhitelistIPs = incoming.WhitelistIPs
@@ -1134,12 +1244,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	cur.SMTP = incoming.SMTP
 	cur.Security = incoming.Security
 	cur.Webhook = incoming.Webhook
-	if incoming.Update.Repo != "" || incoming.Update.Token != "" || incoming.Update.Proxy != "" {
-		cur.Update = incoming.Update
-	}
-	if cur.Update.Repo == "" {
-		cur.Update.Repo = updater.DefaultRepo
-	}
+	// Security Hardening: lock Update.Repo to official repo; only allow Token & Proxy from Web UI
+	cur.Update.Repo = updater.DefaultRepo
+	cur.Update.Token = strings.TrimSpace(incoming.Update.Token)
+	cur.Update.Proxy = strings.TrimSpace(incoming.Update.Proxy)
 	if cur.Security.DefendedRegion == "" {
 		cur.Security.DefendedRegion = "北京"
 	}
@@ -1155,8 +1263,15 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	cur.SecurityEntrance = ent
 	cur.EnableHTTPS = incoming.EnableHTTPS
+	cur.AutoSelfSignedTLS = incoming.AutoSelfSignedTLS
 	cur.TLSCertFile = strings.TrimSpace(incoming.TLSCertFile)
 	cur.TLSKeyFile = strings.TrimSpace(incoming.TLSKeyFile)
+	if cur.EnableHTTPS && cur.AutoSelfSignedTLS && (cur.TLSCertFile == "" || cur.TLSKeyFile == "") {
+		if crt, key, err := storage.EnsureSelfSignedTLS(s.store.DataDir()); err == nil {
+			cur.TLSCertFile = crt
+			cur.TLSKeyFile = key
+		}
+	}
 
 	if err := s.store.SaveSettings(cur); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -1231,6 +1346,30 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, _ *http.Request) {
 		"firewall_backend": s.fw.Backend(),
 		"nginx_env":        env,
 		"storage":          s.store.GetStorageMetrics(),
+		"host_metrics":     s.sec.GetHostMetrics(),
+	})
+}
+
+func (s *Server) handleGenerateSelfSignedTLS(w http.ResponseWriter, _ *http.Request) {
+	crt, key, err := storage.EnsureSelfSignedTLS(s.store.DataDir())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "生成自签名 HTTPS 证书失败: "+err.Error())
+		return
+	}
+	cur := s.store.GetSettings()
+	cur.EnableHTTPS = true
+	cur.AutoSelfSignedTLS = true
+	cur.TLSCertFile = crt
+	cur.TLSKeyFile = key
+	if err := s.store.SaveSettings(cur); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"cert_file": crt,
+		"key_file":  key,
+		"message":   "已生成 10 年期 ECDSA P-256 自签名 HTTPS 证书并启用加密配置（重启 trace-panel 服务后即走 https:// 访问）",
 	})
 }
 

@@ -160,9 +160,22 @@ func runServerCmd(args []string) {
 		settings.Port = *portOverride
 		_ = store.SaveSettings(settings)
 	}
+	if settings.EnableHTTPS && settings.AutoSelfSignedTLS && (settings.TLSCertFile == "" || settings.TLSKeyFile == "") {
+		if crt, key, err := storage.EnsureSelfSignedTLS(*dataDir); err == nil {
+			settings.TLSCertFile = crt
+			settings.TLSKeyFile = key
+			_ = store.SaveSettings(settings)
+		}
+	}
 
 	srvHandler := api.NewServer(store, colMgr, parser, fwMgr, repSvc, secEng, whDisp)
-	listenAddr := fmt.Sprintf("%s:%d", settings.ListenAddr, settings.Port)
+	bindHost := settings.ListenAddr
+	if settings.BindLocalOnly {
+		bindHost = "127.0.0.1"
+	} else if bindHost == "" {
+		bindHost = "0.0.0.0"
+	}
+	listenAddr := fmt.Sprintf("%s:%d", bindHost, settings.Port)
 	httpSrv := &http.Server{
 		Addr:              listenAddr,
 		Handler:           srvHandler.Handler(),

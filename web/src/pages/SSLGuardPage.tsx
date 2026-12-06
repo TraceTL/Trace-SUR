@@ -1,5 +1,15 @@
 import React, { useEffect, useState } from 'react';
-import { Lock, RefreshCw, ShieldCheck, TerminalSquare, ShieldBan, FileSearch } from 'lucide-react';
+import {
+  Lock,
+  RefreshCw,
+  ShieldCheck,
+  TerminalSquare,
+  ShieldBan,
+  FileSearch,
+  HeartPulse,
+  AlertOctagon,
+  CheckCircle2,
+} from 'lucide-react';
 import { apiFetch, buildTimeQuery, formatUnixTime, TimeRangeState } from '../api';
 import { MotionCard } from '../components/MotionPrimitives';
 
@@ -11,36 +21,57 @@ export const SSLGuardPage: React.FC<{
   notify: (m: string, err?: boolean) => void;
 }> = ({ timeRange, refreshTick, onBlockIP, onInspectEvent, notify }) => {
   const [certs, setCerts] = useState<any[]>([]);
-  const [scanning, setScanning] = useState(false);
+  const [uptimeList, setUptimeList] = useState<any[]>([]);
+  const [sshSource, setSshSource] = useState<string>('');
+  const [scanningSSL, setScanningSSL] = useState(false);
+  const [scanningUptime, setScanningUptime] = useState(false);
   const [sshEvents, setSshEvents] = useState<any[]>([]);
 
-  const loadCerts = () => {
+  const loadAll = () => {
     apiFetch<{ items: any[] }>('/api/v1/security/ssl')
       .then((res) => setCerts(res.items || []))
       .catch(() => {});
-  };
 
-  const loadSSH = () => {
+    apiFetch<{ items: any[] }>('/api/v1/security/uptime')
+      .then((res) => setUptimeList(res.items || []))
+      .catch(() => {});
+
+    apiFetch('/api/v1/system/status')
+      .then((res) => setSshSource(res?.host_metrics?.ssh_log_source || ''))
+      .catch(() => {});
+
     apiFetch(`/api/v1/security/events?${buildTimeQuery(timeRange)}&category=ssh_brute&page=1&page_size=30`)
       .then((res) => setSshEvents(res.items || []))
       .catch(() => {});
   };
 
   useEffect(() => {
-    loadCerts();
-    loadSSH();
+    loadAll();
   }, [timeRange, refreshTick]);
 
   const handleRescanSSL = async () => {
-    setScanning(true);
+    setScanningSSL(true);
     try {
-      const res = await apiFetch<{ items: any[] }>('/api/v1/security/ssl/scan', { method: 'POST' });
+      const res = await apiFetch<{ items: any[] }>('/api/v1/security/ssl/scan', { method: 'POST', body: '{}' });
       setCerts(res.items || []);
       notify(`已完成 ${res.items?.length || 0} 个站点的 HTTPS 证书有效性巡检`);
     } catch (e: any) {
       notify(e.message, true);
     } finally {
-      setScanning(false);
+      setScanningSSL(false);
+    }
+  };
+
+  const handleRescanUptime = async () => {
+    setScanningUptime(true);
+    try {
+      const res = await apiFetch<{ items: any[] }>('/api/v1/security/uptime/scan', { method: 'POST', body: '{}' });
+      setUptimeList(res.items || []);
+      notify(`已完成 ${res.items?.length || 0} 个真实站点的可用性探活与暗链篡改扫描`);
+    } catch (e: any) {
+      notify(e.message, true);
+    } finally {
+      setScanningUptime(false);
     }
   };
 
@@ -53,8 +84,84 @@ export const SSLGuardPage: React.FC<{
 
   return (
     <div className="space-y-5">
-      {/* SSL Certificate Health Inspector */}
+      {/* 1. Active Site Availability & Dark-Link Tamper Patrol (Feature D) */}
       <MotionCard index={0} className="overflow-hidden">
+        <div className="p-5 border-b border-gdivider flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2">
+              <HeartPulse className="w-4 h-4 text-gblue" />
+              <h2 className="text-base font-semibold text-gtext">托管网站主动探活与首页暗链篡改巡检</h2>
+            </div>
+            <p className="text-xs text-gmuted">
+              弥补纯日志监控盲区：后台每 3 分钟自动对源站发起 HTTP/HTTPS 拨测，检测站点宕机、TTFB 响应耗时及博彩/色情暗链植入
+            </p>
+          </div>
+          <button onClick={handleRescanUptime} disabled={scanningUptime} className="g-btn-primary !text-xs">
+            <RefreshCw className={`w-4 h-4 ${scanningUptime ? 'animate-spin' : ''}`} />
+            {scanningUptime ? '正在拨测扫描...' : '立即全站探活与暗链扫描'}
+          </button>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs tabular-nums">
+            <thead className="bg-gsurface border-b border-gdivider text-gmuted">
+              <tr>
+                <th className="py-3 px-5">探测站点</th>
+                <th className="py-3 px-4">存活状态</th>
+                <th className="py-3 px-4">HTTP 状态码</th>
+                <th className="py-3 px-4">首包响应耗时</th>
+                <th className="py-3 px-4">暗链 / 敏感词篡改检测</th>
+                <th className="py-3 px-5 text-right">最近巡检时间</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gdivider">
+              {uptimeList.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="py-10 text-center text-gmuted">
+                    暂无真实托管站点探活记录（演示站点自动跳过；接入真实站点后可点击右上角立即巡检）
+                  </td>
+                </tr>
+              )}
+              {uptimeList.map((u) => (
+                <tr key={u.site_id} className="hover:bg-gsurface/60">
+                  <td className="py-3 px-5">
+                    <div className="font-semibold text-gtext">{u.site_name}</div>
+                    <div className="font-mono text-[11px] text-gmuted">{u.probe_url}</div>
+                  </td>
+                  <td className="py-3 px-4">
+                    {u.reachable ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-ggreen-tint text-ggreen font-semibold text-[11px]">
+                        <CheckCircle2 className="w-3 h-3" />
+                        在线正常
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-gred-tint text-gred font-semibold text-[11px]">
+                        <AlertOctagon className="w-3 h-3" />
+                        异常 / 不可达
+                      </span>
+                    )}
+                  </td>
+                  <td className="py-3 px-4 font-mono font-semibold">{u.status_code || u.error || '-'}</td>
+                  <td className="py-3 px-4 font-mono">{u.latency_ms ? `${u.latency_ms.toFixed(1)} ms` : '-'}</td>
+                  <td className="py-3 px-4">
+                    {u.tamper_detected ? (
+                      <span className="px-2.5 py-0.5 rounded-full bg-gred-tint text-gred font-semibold">
+                        🚨 发现违规词: {u.tamper_keyword}
+                      </span>
+                    ) : (
+                      <span className="text-ggreen font-medium">✓ 未见暗链篡改</span>
+                    )}
+                  </td>
+                  <td className="py-3 px-5 text-right text-gmuted">{formatUnixTime(u.checked_at)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </MotionCard>
+
+      {/* 2. SSL Certificate Health Inspector */}
+      <MotionCard index={1} className="overflow-hidden">
         <div className="p-5 border-b border-gdivider flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-0.5">
             <div className="flex items-center gap-2">
@@ -65,9 +172,9 @@ export const SSLGuardPage: React.FC<{
               后台每 6 小时自动检测所有站点 HTTPS 证书链有效天数，低于预警阈值时自动通过 Webhook 机器人推送续签提醒
             </p>
           </div>
-          <button onClick={handleRescanSSL} disabled={scanning} className="g-btn-primary">
-            <RefreshCw className={`w-4 h-4 ${scanning ? 'animate-spin' : ''}`} />
-            {scanning ? '正在握手检测...' : '立即巡检全部站点证书'}
+          <button onClick={handleRescanSSL} disabled={scanningSSL} className="g-btn-secondary !text-xs">
+            <RefreshCw className={`w-4 h-4 text-gblue ${scanningSSL ? 'animate-spin' : ''}`} />
+            {scanningSSL ? '正在握手检测...' : '立即巡检全部站点证书'}
           </button>
         </div>
 
@@ -127,8 +234,8 @@ export const SSLGuardPage: React.FC<{
         </div>
       </MotionCard>
 
-      {/* Host SSH Brute-Force Protection Log */}
-      <MotionCard index={1} className="overflow-hidden">
+      {/* 3. Host SSH Brute-Force Protection Log (File + systemd-journald Dual Channel, Feature E) */}
+      <MotionCard index={2} className="overflow-hidden">
         <div className="p-5 border-b border-gdivider flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-0.5">
             <div className="flex items-center gap-2">
@@ -136,12 +243,12 @@ export const SSLGuardPage: React.FC<{
               <h2 className="text-base font-semibold text-gtext">服务器宿主机 SSH 登录暴力破解联防记录</h2>
             </div>
             <p className="text-xs text-gmuted">
-              在 Linux 服务器上自动只读监听 <code className="font-mono">/var/log/auth.log</code> 与 <code className="font-mono">/var/log/secure</code>，连续猜解密码超阈值时自动联动内核防火墙拉黑 IP
+              全发行版双通道只读监听：<code className="font-mono">/var/log/auth.log</code>、<code className="font-mono">/var/log/secure</code> 及 Debian 12 / Ubuntu 24+ <code className="font-mono">systemd-journald</code> 流
             </p>
           </div>
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-ggreen-tint text-ggreen text-xs font-medium">
             <ShieldCheck className="w-3.5 h-3.5" />
-            SSH 实时守护中
+            SSH 守护通道: {sshSource && sshSource !== 'inactive' ? sshSource : '自动就绪'}
           </span>
         </div>
 

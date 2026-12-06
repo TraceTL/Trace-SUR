@@ -294,4 +294,129 @@ func TestFullTracePanelEndToEnd(t *testing.T) {
 	if wRep.Code != http.StatusOK {
 		t.Fatalf("report generation failed: %s", wRep.Body.String())
 	}
+
+	// 11. v2.2 Security Hardening: Dynamic Logged-in Admin IP Protection, CSRF, Path Sandbox, Locked Repo & Self-Signed TLS
+	// (a) Admin IP 198.51.100.10 logged in at step 4 -> must be shielded by 24h anti-lockout pool even when adminClientIP == ""
+	if _, err := fw.BlockIP("198.51.100.10", "accidental cc trigger", "all", "", 3600); err == nil {
+		t.Fatalf("expected 24h dynamic admin anti-lockout pool to refuse banning logged-in admin IP 198.51.100.10")
+	}
+	// (b) SSH Jail time-cap enforcement: permanent (0s) or 99999s must be capped <= 3600s
+	sshRec, err := fw.BlockSSH("203.0.113.199", "ssh brute test", 22, 0)
+	if err != nil {
+		t.Fatalf("BlockSSH failed: %v", err)
+	}
+	if sshRec.ExpiresAt == 0 || (sshRec.ExpiresAt-sshRec.CreatedAt) > 3600 {
+		t.Fatalf("expected SSH jail ban to be strictly time-capped <= 3600s, got %+v", sshRec)
+	}
+
+	// (c) CSRF Cross-Origin Forged Request Rejection
+	csrfReq := httptest.NewRequest("POST", "/api/v1/firewall/blocks", strings.NewReader(`{"ip":"203.0.113.123"}`))
+	csrfReq.Host = "panel.local:9098"
+	csrfReq.Header.Set("Origin", "https://evil-attacker.example")
+	for _, c := range authCookies {
+		csrfReq.AddCookie(c)
+	}
+	wCSRF := httptest.NewRecorder()
+	handler.ServeHTTP(wCSRF, csrfReq)
+	if wCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected cross-origin forged POST to be rejected with 403, got %d", wCSRF.Code)
+	}
+
+	// (d) Log Path Sandbox rejecting sensitive system files & traversal
+	wBadSite := authedReq("POST", "/api/v1/sites", `{"name":"hack.com","access_log_path":"/etc/shadow"}`)
+	if wBadSite.Code != http.StatusBadRequest {
+		t.Fatalf("expected /etc/shadow log path to be blocked by sandbox, got %d", wBadSite.Code)
+	}
+	wTravSite := authedReq("POST", "/api/v1/sites", `{"name":"hack2.com","access_log_path":"/www/wwwlogs/../../etc/passwd.log"}`)
+	if wTravSite.Code != http.StatusBadRequest {
+		t.Fatalf("expected .. traversal log path to be blocked by sandbox, got %d", wTravSite.Code)
+	}
+
+	// (e) Locked Update.Repo cannot be hijacked from Web UI + 1-click Self-Signed TLS generation
+	curSettings := store.GetSettings()
+	curSettings.Update.Repo = "evil-hacker/trojan-repo"
+	curSettings.Security.GeoBlockMode = "block_overseas"
+	curSettings.Security.GeoAllowSpiders = true
+	setJSON, _ := json.Marshal(curSettings)
+	wUpdSet := authedReq("PUT", "/api/v1/settings", string(setJSON))
+	if wUpdSet.Code != http.StatusOK {
+		t.Fatalf("PUT settings failed: %s", wUpdSet.Body.String())
+	}
+	if store.GetSettings().Update.Repo != "TraceTL/Trace-SUR" {
+		t.Fatalf("security failure: update.repo was hijacked to %s", store.GetSettings().Update.Repo)
+	}
+	wTLS := authedReq("POST", "/api/v1/settings/tls-selfsign", `{}`)
+	if wTLS.Code != http.StatusOK || !store.GetSettings().EnableHTTPS {
+		t.Fatalf("1-click self-signed TLS failed (%d): %s", wTLS.Code, wTLS.Body.String())
+	}
+
+	// 12. v2.2 Mainstream Features A, B, C, D, F Verification
+	// (A) True vs Fake Spider Verification
+	if enricher.VerifySpider("Baiduspider", "220.181.108.95") != 1 {
+		t.Fatalf("expected official Baidu CIDR 220.181.108.95 to verify as true spider (1)")
+	}
+	if enricher.VerifySpider("Baiduspider", "198.51.100.188") != -1 {
+		t.Fatalf("expected random IP 198.51.100.188 claiming Baiduspider to be flagged as fake spider (-1)")
+	}
+	fakeSpLine := `{"ts":` + nowStr + `.0,"ip":"198.51.100.188","port":51000,"host":"www.trace-cloud.cn","method":"GET","uri":"/article/1","status":200,"bytes":4200,"rt":0.01,"ua":"Mozilla/5.0 (compatible; Baiduspider/2.0)"}`
+	if ent, ok := parser.ParseAccessLine("local", "site_demo_portal", "www.trace-cloud.cn", fakeSpLine, rule, true); ok {
+		store.Ingest(ent)
+	}
+
+	// (B) GeoIP Overseas Block: Verified Googlebot (66.249.66.1, US) is EXEMPTED, while random US visitor (8.8.4.4) is BLOCKED!
+	gbotLine := `{"ts":` + nowStr + `.0,"ip":"66.249.66.1","port":52001,"host":"www.trace-cloud.cn","method":"GET","uri":"/sitemap.xml","status":200,"bytes":1800,"rt":0.01,"ua":"Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"}`
+	if ent, ok := parser.ParseAccessLine("local", "site_demo_portal", "www.trace-cloud.cn", gbotLine, rule, true); ok {
+		sec.InspectEntry(ent)
+	}
+	wGbotEv := authedReq("GET", "/api/v1/security/events?range=30d&ip=66.249.66.1", "")
+	if strings.Contains(wGbotEv.Body.String(), "66.249.66.1") {
+		t.Fatalf("expected verified Googlebot 66.249.66.1 to be exempted from GeoIP overseas block!")
+	}
+	overseasLine := `{"ts":` + nowStr + `.0,"ip":"64.233.191.255","port":52002,"host":"www.trace-cloud.cn","method":"GET","uri":"/login","status":200,"bytes":900,"rt":0.02,"ua":"Mozilla/5.0 Chrome/131.0"}`
+	if ent, ok := parser.ParseAccessLine("local", "site_demo_portal", "www.trace-cloud.cn", overseasLine, rule, true); ok {
+		// Force non-China country check for deterministic test
+		ent.Country = "美国"
+		sec.InspectEntry(ent)
+	}
+	wGeoEv := authedReq("GET", "/api/v1/security/events?range=30d&category=geo_block", "")
+	if !strings.Contains(wGeoEv.Body.String(), "64.233.191.255") {
+		t.Fatalf("expected GeoIP overseas block event for 64.233.191.255, got: %s", wGeoEv.Body.String())
+	}
+
+	// Reset GeoBlockMode to "off" so we test (C) Multi-Layer Anti-Evasion Decoder cleanly
+	curSettings = store.GetSettings()
+	curSettings.Security.GeoBlockMode = "off"
+	_ = store.SaveSettings(curSettings)
+
+	// (C) Double URL-encoded LFI (%252e%252e%252fetc/passwd) + SQL inline comment evasion (UN/**/ION /*!50000SELECT*/)
+	evasionLine := `{"ts":` + nowStr + `.0,"ip":"198.51.100.222","port":53000,"host":"www.trace-cloud.cn","method":"GET","uri":"/dl?f=%252e%252e%252f%252e%252e%252fetc%252fpasswd&q=1%20UN/**/ION%20/*!50000SELECT*/%20password%20FROM%20users","status":403,"bytes":180,"rt":0.01,"ua":"Mozilla/5.0"}`
+	if ent, ok := parser.ParseAccessLine("local", "site_demo_portal", "www.trace-cloud.cn", evasionLine, rule, true); ok {
+		sec.InspectEntry(ent)
+	}
+	wEvasion := authedReq("GET", "/api/v1/security/events?range=30d&ip=198.51.100.222", "")
+	if !strings.Contains(wEvasion.Body.String(), "198.51.100.222") {
+		t.Fatalf("expected multi-layer anti-evasion decoder to catch obfuscated LFI+SQLi from 198.51.100.222, got: %s", wEvasion.Body.String())
+	}
+
+	// (F) Referer & Static Bandwidth Hotlink Detection
+	for i := 0; i < 6; i++ {
+		hlLine := `{"ts":` + nowStr + `.0,"ip":"203.0.113.88","port":54000,"host":"www.trace-cloud.cn","method":"GET","uri":"/uploads/banner.png","status":200,"bytes":204800,"rt":0.01,"referer":"https://steal-bandwidth.org/post.html","ua":"Mozilla/5.0"}`
+		if ent, ok := parser.ParseAccessLine("local", "site_demo_portal", "www.trace-cloud.cn", hlLine, rule, true); ok {
+			store.Ingest(ent)
+		}
+	}
+	time.Sleep(1800 * time.Millisecond)
+
+	wRef := authedReq("GET", "/api/v1/referers?range=7d&site_id=all", "")
+	if wRef.Code != http.StatusOK || !strings.Contains(wRef.Body.String(), "steal-bandwidth.org") || !strings.Contains(wRef.Body.String(), `"is_hotlink_suspect":true`) {
+		t.Fatalf("expected referers endpoint to flag steal-bandwidth.org as hotlink suspect, got: %s", wRef.Body.String())
+	}
+	wSpidersV22 := authedReq("GET", "/api/v1/spiders?range=7d&site_id=all", "")
+	if !strings.Contains(wSpidersV22.Body.String(), "198.51.100.188") {
+		t.Fatalf("expected /api/v1/spiders fake_ips to report spoofed spider 198.51.100.188, got: %s", wSpidersV22.Body.String())
+	}
+	wUptime := authedReq("GET", "/api/v1/security/uptime", "")
+	if wUptime.Code != http.StatusOK {
+		t.Fatalf("expected /api/v1/security/uptime 200 OK, got %d", wUptime.Code)
+	}
 }
