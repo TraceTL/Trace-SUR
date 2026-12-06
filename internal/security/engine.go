@@ -820,6 +820,41 @@ func maxIntVal(a, b int) int {
 	return b
 }
 
+func normalizeGeoToken(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	alias := map[string]string{
+		"cn": "中国", "china": "中国", "中国大陆": "中国", "内地": "中国",
+		"us": "美国", "usa": "美国", "united states": "美国",
+		"ru": "俄罗斯", "russia": "俄罗斯",
+		"jp": "日本", "japan": "日本",
+		"kr": "韩国", "korea": "韩国",
+		"sg": "新加坡", "singapore": "新加坡",
+		"de": "德国", "germany": "德国",
+		"nl": "荷兰", "netherlands": "荷兰",
+		"gb": "英国", "uk": "英国",
+		"fr": "法国", "france": "法国",
+		"in": "印度", "india": "印度",
+		"vn": "越南", "vietnam": "越南",
+		"ua": "乌克兰", "ukraine": "乌克兰",
+		"中国香港": "香港", "hk": "香港",
+		"中国澳门": "澳门", "mo": "澳门",
+		"中国台湾": "台湾", "tw": "台湾",
+	}
+	if mapped, ok := alias[strings.ToLower(s)]; ok {
+		return mapped
+	}
+	for _, sfx := range []string{"壮族自治区", "维吾尔自治区", "回族自治区", "特别行政区", "自治区", "省", "市"} {
+		if len([]rune(s)) > len([]rune(sfx))+1 && strings.HasSuffix(s, sfx) {
+			s = strings.TrimSuffix(s, sfx)
+			break
+		}
+	}
+	return s
+}
+
 // evaluateGeoAccessControl enforces SafeLine-style GeoIP regional blocking while optionally sparing verified SEO spiders.
 func (e *Engine) evaluateGeoAccessControl(ent *model.LogEntry, settings model.PanelSettings) bool {
 	sec := settings.Security
@@ -835,30 +870,39 @@ func (e *Engine) evaluateGeoAccessControl(ent *model.LogEntry, settings model.Pa
 		return false
 	}
 
+	entCountry := normalizeGeoToken(ent.Country)
+	entProvince := normalizeGeoToken(ent.Province)
+
+	var cleanTargets []string
+	for _, raw := range sec.GeoCountries {
+		if norm := normalizeGeoToken(raw); norm != "" {
+			cleanTargets = append(cleanTargets, norm)
+		}
+	}
+
 	shouldBlock := false
 	reasonDetail := ""
 
 	switch mode {
 	case "block_overseas":
-		if ent.Country != "中国" {
+		if entCountry != "中国" && entProvince != "香港" && entProvince != "澳门" && entProvince != "台湾" {
 			shouldBlock = true
 			reasonDetail = fmt.Sprintf("地域访问控制: 拦截境外访问来源 (%s)", ent.Country)
 		}
 	case "block_list":
-		for _, loc := range sec.GeoCountries {
-			loc = strings.TrimSpace(loc)
-			if loc != "" && (ent.Country == loc || ent.Province == loc) {
+		for _, loc := range cleanTargets {
+			if entCountry == loc || entProvince == loc {
 				shouldBlock = true
 				reasonDetail = fmt.Sprintf("地域黑名单命中: %s", loc)
 				break
 			}
 		}
 	case "allow_list":
-		if len(sec.GeoCountries) > 0 {
+		// Safety guard: never enforce an empty allow_list (prevents accidental 100% traffic block)
+		if len(cleanTargets) > 0 {
 			allowed := false
-			for _, loc := range sec.GeoCountries {
-				loc = strings.TrimSpace(loc)
-				if loc != "" && (ent.Country == loc || ent.Province == loc) {
+			for _, loc := range cleanTargets {
+				if entCountry == loc || entProvince == loc {
 					allowed = true
 					break
 				}

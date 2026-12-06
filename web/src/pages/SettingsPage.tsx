@@ -21,7 +21,7 @@ import { apiFetch, formatBytes } from '../api';
 import { SlidingTabs } from '../components/MotionPrimitives';
 import { ConfirmDiffModal, DiffItem } from '../components/Modals';
 import { CustomRulesPanel, WhitelistPanel } from '../components/DefenseRulesAndWhitelist';
-import { CHINA_PROVINCE_COORDS } from '../maps/geoCoords';
+import { CHINA_PROVINCE_COORDS, WORLD_COUNTRY_MAP } from '../maps/geoCoords';
 
 type SettingTab = 'filter' | 'defense' | 'baota_cdn' | 'webhook' | 'smtp' | 'security';
 
@@ -61,7 +61,9 @@ export const SettingsPage: React.FC<{
   const [excludeIPText, setExcludeIPText] = useState('');
   const [whitelistText, setWhitelistText] = useState('');
   const [customCDNText, setCustomCDNText] = useState('');
-  const [geoCountriesText, setGeoCountriesText] = useState('');
+  const [selectedGeoRegions, setSelectedGeoRegions] = useState<string[]>([]);
+  const [geoSearch, setGeoSearch] = useState('');
+  const [geoPickerOpen, setGeoPickerOpen] = useState(false);
   const [tamperKeywordsText, setTamperKeywordsText] = useState('');
   const [smtpToText, setSmtpToText] = useState('');
 
@@ -87,7 +89,7 @@ export const SettingsPage: React.FC<{
         setExcludeIPText((gf.exclude_ips || []).join(', '));
         setWhitelistText((s.whitelist_ips || []).join(', '));
         setCustomCDNText((s.custom_cdn_blocks || []).join(', '));
-        setGeoCountriesText((s.security?.geo_countries || []).join(', '));
+        setSelectedGeoRegions(s.security?.geo_countries || []);
         setTamperKeywordsText((s.security?.tamper_keywords || []).join(', '));
         setSmtpToText((s.smtp?.to_emails || []).join(', '));
       })
@@ -110,9 +112,10 @@ export const SettingsPage: React.FC<{
     return <div className="g-card p-12 text-center text-sm text-gmuted">正在加载全局配置...</div>;
   }
 
+  // Support both English comma, Chinese full-width comma/pause/semicolon, and newlines!
   const splitList = (txt: string) =>
     txt
-      .split(/[\n,]+/)
+      .split(/[\n,，、;；]+/)
       .map((s) => s.trim())
       .filter(Boolean);
 
@@ -122,7 +125,7 @@ export const SettingsPage: React.FC<{
     custom_cdn_blocks: splitList(customCDNText),
     security: {
       ...settings.security,
-      geo_countries: splitList(geoCountriesText),
+      geo_countries: selectedGeoRegions,
       tamper_keywords: splitList(tamperKeywordsText),
     },
     global_filter: {
@@ -321,6 +324,16 @@ export const SettingsPage: React.FC<{
   const requestSaveConfirmation = (e: React.FormEvent) => {
     e.preventDefault();
     const updated = buildUpdatedSettings();
+    const gMode = updated.security?.geo_block_mode || 'off';
+    if ((gMode === 'block_list' || gMode === 'allow_list') && (!updated.security?.geo_countries || updated.security.geo_countries.length === 0)) {
+      notify(
+        gMode === 'allow_list'
+          ? '防误封拦截：开启「仅放行指定地区」模式时，必须至少点选 1 个国家或省份，否则会导致正常访客无法访问！'
+          : '请至少点选 1 个需要拦截的目标国家或省份',
+        true
+      );
+      return;
+    }
     const { diffs, impacts, danger } = computeDiffsAndImpacts(updated);
     setPendingConfirm({
       title: '确认保存并应用设置变更？',
@@ -1142,27 +1155,163 @@ export const SettingsPage: React.FC<{
                   <select
                     value={sec.geo_block_mode || 'off'}
                     onChange={(e) => setSettings({ ...settings, security: { ...sec, geo_block_mode: e.target.value } })}
-                    className="g-input font-medium"
+                    className="g-input font-medium bg-white"
                   >
                     <option value="off">关闭地域限制（全球正常放行）</option>
                     <option value="block_overseas">🌏 一键拦截全部中国境外访问</option>
-                    <option value="block_list">🚫 拦截下方指定国家 / 省份</option>
-                    <option value="allow_list">✅ 仅放行下方指定国家 / 省份</option>
+                    <option value="block_list">🚫 拦截下方点选的国家 / 省份</option>
+                    <option value="allow_list">✅ 仅放行下方点选的国家 / 省份</option>
                   </select>
                 </div>
+
                 <div className="md:col-span-2">
-                  <label className="block text-gmuted mb-1">
-                    指定国家或国内省份名单（逗号分隔，用于黑名单或白名单模式，如：美国, 俄罗斯 或 广东, 北京）
-                  </label>
-                  <input
-                    value={geoCountriesText}
-                    onChange={(e) => setGeoCountriesText(e.target.value)}
-                    disabled={!sec.geo_block_mode || sec.geo_block_mode === 'off' || sec.geo_block_mode === 'block_overseas'}
-                    placeholder="例如：美国, 荷兰, 俄罗斯"
-                    className="g-input disabled:opacity-50"
-                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                    <label className="text-gmuted">
+                      可视化点选目标国家或国内省份（直接对接离线 ip2region 标准库，杜绝手打错别字失效）
+                    </label>
+                    {(sec.geo_block_mode === 'block_list' || sec.geo_block_mode === 'allow_list') && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSelectedGeoRegions((prev) =>
+                              Array.from(new Set([...prev, '美国', '俄罗斯', '荷兰', '德国', '乌克兰', '罗马尼亚']))
+                            )
+                          }
+                          className="text-[11px] text-gblue hover:underline"
+                        >
+                          + 常用高危扫描国
+                        </button>
+                        {selectedGeoRegions.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedGeoRegions([])}
+                            className="text-[11px] text-gred hover:underline ml-2"
+                          >
+                            清空已选
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {(!sec.geo_block_mode || sec.geo_block_mode === 'off' || sec.geo_block_mode === 'block_overseas') ? (
+                    <div className="g-input bg-white/60 text-gmuted flex items-center">
+                      {sec.geo_block_mode === 'block_overseas'
+                        ? '当前已设为「一键拦截全部中国境外访问」，无需手动点选国家名单'
+                        : '切换到「拦截指定国家/省份」或「仅放行指定国家/省份」后可在此点选地区'}
+                    </div>
+                  ) : (
+                    <div className="bg-white border border-gborder rounded-xl p-2.5 space-y-2.5">
+                      {/* Selected Chips */}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {selectedGeoRegions.map((reg) => (
+                          <span
+                            key={reg}
+                            className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium ${
+                              sec.geo_block_mode === 'allow_list'
+                                ? 'bg-ggreen-tint text-ggreen'
+                                : 'bg-gred-tint text-gred'
+                            }`}
+                          >
+                            <span>{reg}</span>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedGeoRegions((prev) => prev.filter((x) => x !== reg))}
+                              className="hover:opacity-75 font-bold ml-0.5"
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => setGeoPickerOpen((o) => !o)}
+                          className="px-2.5 py-0.5 rounded-full border border-dashed border-gblue text-gblue hover:bg-gblue-tint/50 text-xs font-medium transition"
+                        >
+                          {geoPickerOpen ? '收起地区选择面板 ▲' : '+ 点击勾选国家 / 省份 ▼'}
+                        </button>
+                      </div>
+
+                      {/* Expandable Searchable Standard Region Grid */}
+                      {geoPickerOpen && (
+                        <div className="border-t border-gdivider pt-2.5 space-y-2.5">
+                          <input
+                            value={geoSearch}
+                            onChange={(e) => setGeoSearch(e.target.value)}
+                            placeholder="输入拼音或汉字快速筛选国家 / 省份（如：美国、广东）..."
+                            className="g-input !py-1.5"
+                          />
+                          <div className="max-h-48 overflow-y-auto space-y-2.5 pr-1">
+                            <div>
+                              <div className="text-[11px] font-semibold text-gmuted mb-1">🌏 海外国家与地区（ip2region 标准名）</div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {Object.keys(WORLD_COUNTRY_MAP)
+                                  .filter((c) => c !== '海外' && (!geoSearch.trim() || c.includes(geoSearch.trim())))
+                                  .map((c) => {
+                                    const active = selectedGeoRegions.includes(c);
+                                    return (
+                                      <button
+                                        type="button"
+                                        key={c}
+                                        onClick={() =>
+                                          setSelectedGeoRegions((prev) =>
+                                            prev.includes(c) ? prev.filter((x) => x !== c) : [...prev, c]
+                                          )
+                                        }
+                                        className={`px-2 py-0.5 rounded-lg border text-[11px] transition ${
+                                          active
+                                            ? 'bg-gblue text-white border-gblue font-semibold'
+                                            : 'bg-gsurface border-gdivider text-gtext hover:border-gblue/50'
+                                        }`}
+                                      >
+                                        {active ? `✓ ${c}` : c}
+                                      </button>
+                                    );
+                                  })}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] font-semibold text-gmuted mb-1">🇨🇳 中国省级行政区（34 省/直辖市/自治区/港澳台）</div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {Object.keys(CHINA_PROVINCE_COORDS)
+                                  .filter((p) => !geoSearch.trim() || p.includes(geoSearch.trim()))
+                                  .map((p) => {
+                                    const active = selectedGeoRegions.includes(p);
+                                    return (
+                                      <button
+                                        type="button"
+                                        key={p}
+                                        onClick={() =>
+                                          setSelectedGeoRegions((prev) =>
+                                            prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]
+                                          )
+                                        }
+                                        className={`px-2 py-0.5 rounded-lg border text-[11px] transition ${
+                                          active
+                                            ? 'bg-gblue text-white border-gblue font-semibold'
+                                            : 'bg-gsurface border-gdivider text-gtext hover:border-gblue/50'
+                                        }`}
+                                      >
+                                        {active ? `✓ ${p}` : p}
+                                      </button>
+                                    );
+                                  })}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
+
+              {sec.geo_block_mode && sec.geo_block_mode !== 'off' && !sec.auto_mitigate && (
+                <div className="text-[11px] text-[#B06000] bg-gyellow-tint/60 border border-gyellow/30 rounded-lg px-3 py-2">
+                  💡 提示：当前上方未勾选「超阈值自动通过内核防火墙封禁」，地域命中将只记录审计告警；若需在 80/443 端口真正阻断访问，请同时勾选上方自动封禁开关。
+                </div>
+              )}
 
               <div className="flex flex-wrap gap-6 pt-1">
                 <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
