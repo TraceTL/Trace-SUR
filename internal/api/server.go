@@ -28,7 +28,7 @@ import (
 	"trace-panel/internal/updater"
 )
 
-const PanelVersion = "2.2.0"
+const PanelVersion = "2.2.1"
 
 type Server struct {
 	store     *storage.Engine
