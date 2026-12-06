@@ -3,11 +3,15 @@ package security
 import (
 	"fmt"
 	"net"
+	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/corazawaf/libinjection-go"
 
 	"trace-panel/internal/enricher"
 	"trace-panel/internal/firewall"
@@ -164,6 +168,16 @@ type Engine struct {
 	prevCPUTotal uint64
 	sshLogSource atomic.Value // string: "/var/log/auth.log" | "/var/log/secure" | "systemd-journald" | "inactive"
 
+	cloudMu       sync.RWMutex
+	cloudRules    []cloudCVERule
+	cloudScanners []string
+	cloudStatus   model.CloudRulesStatus
+
+	wartimeMu        sync.RWMutex
+	wartimeUntil     int64
+	wartimeReason    string
+	synCookieApplied atomic.Bool
+
 	stopCh chan struct{}
 }
 
@@ -185,9 +199,12 @@ func NewEngine(store *storage.Engine, fw *firewall.Manager, locator *enricher.IP
 		}
 	}
 	eng.ReloadRulesAndWhitelist()
+	eng.initCloudRules()
 	go eng.networkAndSSHLoop()
 	go eng.sslInspectionLoop()
 	go eng.uptimeAndHostLoop()
+	go eng.cloudRulesSyncLoop()
+	go eng.webshellMonitorLoop()
 	return eng
 }
 
@@ -197,6 +214,92 @@ func (e *Engine) Stop() {
 
 func (e *Engine) DirectCDNHits() int64 {
 	return e.directCDNHits.Load()
+}
+
+// IsUnderAttackMode returns whether Peacetime/Wartime adaptive defense is currently in strict Wartime mode.
+func (e *Engine) IsUnderAttackMode() (bool, string) {
+	sec := e.store.GetSettings().Security
+	switch sec.EmergencyMode {
+	case "forced_on":
+		return true, "管理员手动强制开启战时严防模式"
+	case "forced_off":
+		return false, ""
+	}
+	e.wartimeMu.RLock()
+	defer e.wartimeMu.RUnlock()
+	if time.Now().Unix() < e.wartimeUntil {
+		return true, e.wartimeReason
+	}
+	return false, ""
+}
+
+func (e *Engine) ensureLinuxSynCookies() {
+	if runtime.GOOS != "linux" || e.synCookieApplied.Load() {
+		return
+	}
+	if err := exec.Command("sysctl", "-w", "net.ipv4.tcp_syncookies=1").Run(); err == nil {
+		e.synCookieApplied.Store(true)
+	}
+}
+
+// evaluateWartimeTrigger evaluates host QPS, CPU, 5xx spike and SYN flood telemetry to switch Peacetime <-> Wartime.
+func (e *Engine) evaluateWartimeTrigger(settings model.PanelSettings) {
+	sec := settings.Security
+	if sec.EmergencyMode == "forced_on" {
+		e.ensureLinuxSynCookies()
+		return
+	}
+	if sec.EmergencyMode == "forced_off" {
+		e.wartimeMu.Lock()
+		e.wartimeUntil = 0
+		e.wartimeReason = ""
+		e.wartimeMu.Unlock()
+		return
+	}
+
+	now := time.Now().Unix()
+	qpsThr := sec.UnderAttackQPS
+	if qpsThr <= 0 {
+		qpsThr = 150
+	}
+	cpuThr := sec.UnderAttackCPU
+	if cpuThr <= 0 {
+		cpuThr = 85
+	}
+
+	qps, _ := e.store.GetRealtimeRate("all")
+	host := e.GetHostMetrics()
+	e.netMu.RLock()
+	underSyn := e.latestNet.UnderSYNFlood
+	synCnt := e.latestNet.SynRecvCount
+	e.netMu.RUnlock()
+
+	e.rateMu.Lock()
+	err5xx := 0
+	if e.err5xxTs == now/60 {
+		err5xx = e.err5xxCt
+	}
+	e.rateMu.Unlock()
+
+	reason := ""
+	switch {
+	case underSyn:
+		reason = fmt.Sprintf("检测到 SYN 半连接洪泛 (%d)，自动切换战时严防", synCnt)
+	case qps >= float64(qpsThr):
+		reason = fmt.Sprintf("站点实时 QPS 高达 %.1f (阈值 %.0f)，自动切换战时严防", qps, float64(qpsThr))
+	case host.CPUPercent >= float64(cpuThr) && qps >= 20:
+		reason = fmt.Sprintf("宿主机 CPU 负载飙升至 %.1f%% 且并发活跃，自动切换战时严防", host.CPUPercent)
+	case err5xx >= 25:
+		reason = fmt.Sprintf("1 分钟内 5xx 异常激增 (%d 次)，自动切换战时严防", err5xx)
+	}
+
+	if reason != "" {
+		e.wartimeMu.Lock()
+		e.wartimeUntil = now + 300 // Hold Wartime mode for at least 5 minutes
+		e.wartimeReason = reason
+		e.wartimeMu.Unlock()
+		e.ensureLinuxSynCookies()
+	}
 }
 
 // ReloadRulesAndWhitelist refreshes in-memory whitelist & custom defense rules immediately on config/rule edits.
@@ -298,10 +401,13 @@ func (e *Engine) InspectEntry(ent *model.LogEntry) {
 		return
 	}
 
-	// Stage 0.A: Never treat known CDN Edge Node IPs as attackers; record unconfigured-real_ip hint instead
-	if parsed := net.ParseIP(ent.RemoteIP); parsed != nil && enricher.IsKnownPublicCDN(parsed, settings.CustomCDNBlocks) {
-		e.directCDNHits.Add(1)
-		return
+	// Stage 0.A: Only exempt known CDN Edge Node IPs when TrustedCDN is explicitly enabled by user;
+	// on direct-origin servers, Cloudflare WARP / proxy exit IPs must NOT trigger false CDN alerts or bypass blocks.
+	if settings.TrustedCDN {
+		if parsed := net.ParseIP(ent.RemoteIP); parsed != nil && enricher.IsKnownPublicCDN(parsed, settings.CustomCDNBlocks) {
+			e.directCDNHits.Add(1)
+			return
+		}
 	}
 
 	// Stage 0.B: Pre-filter against IP/CIDR and URI Whitelist
@@ -429,7 +535,7 @@ func (e *Engine) evaluateCustomRules(ent *model.LogEntry, settings model.PanelSe
 		}
 
 		banned := false
-		if r.Action == "block" {
+		if r.Action == "block" && !settings.Security.EmergencyPauseAllBans {
 			dur := r.BanDuration
 			if dur < 0 {
 				dur = settings.Security.AutoBanDurationSec
@@ -495,6 +601,10 @@ func matchOperator(val, op, pattern string, re *regexp.Regexp) bool {
 func (e *Engine) inspectCrowdSecCC(ent *model.LogEntry, settings model.PanelSettings) {
 	sec := settings.Security
 	burst, refillQPS := resolveCCParams(sec)
+	if underAttack, _ := e.IsUnderAttackMode(); underAttack {
+		burst = maxIntVal(15, burst/2)
+		refillQPS = refillQPS * 0.6
+	}
 	winSec := int64(sec.CCWindowSec)
 	if winSec <= 0 {
 		winSec = 10
@@ -563,7 +673,7 @@ func (e *Engine) inspectCrowdSecCC(ent *model.LogEntry, settings model.PanelSett
 			e.rateMu.Unlock()
 
 			autoBanned := false
-			if sec.AutoMitigate {
+			if sec.AutoMitigate && !sec.EmergencyPauseAllBans {
 				if _, err := e.fw.BlockIP(
 					ent.RemoteIP,
 					fmt.Sprintf("CrowdSec自动防御: CC洪泛 (%ds内 %d 动态请求)", winSec, winReqs),
@@ -641,6 +751,7 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 	topSnippet := ""
 
 	uaLower := strings.ToLower(ent.UserAgent)
+	scannerMatched := false
 	for _, sr := range scannerRules {
 		if strings.Contains(uaLower, sr.kw) {
 			totalScore += sr.score
@@ -650,7 +761,25 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 			topLabel = "自动化漏洞扫描器探测"
 			topRuleID = sr.id
 			topSnippet = "UA: " + truncateStr(ent.UserAgent, 140)
+			scannerMatched = true
 			break
+		}
+	}
+	if !scannerMatched && uaLower != "" {
+		e.cloudMu.RLock()
+		cloudScanners := e.cloudScanners
+		e.cloudMu.RUnlock()
+		for _, kw := range cloudScanners {
+			if strings.Contains(uaLower, kw) {
+				totalScore += 6
+				breakdowns = append(breakdowns, fmt.Sprintf("CRS-CLOUD-SCANNER(OWASP云端扫描器:%s +6分)", kw))
+				topCat = "scanner"
+				topSev = "high"
+				topLabel = "自动化漏洞扫描器探测 (OWASP CRS)"
+				topRuleID = "CRS-CLOUD-SCANNER"
+				topSnippet = "UA: " + truncateStr(ent.UserAgent, 140)
+				break
+			}
 		}
 	}
 
@@ -659,6 +788,42 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 	normBody := NormalizeAttackInput(ent.PostBody)
 	combined := normURI + " " + normRef + " " + normBody
 
+	// Stage 3.A: OWASP libinjection-go AST lexical SQLi & XSS engine (on decoded query string & POST body)
+	normQuery := ""
+	if qIdx := strings.IndexByte(ent.URI, '?'); qIdx >= 0 && qIdx+1 < len(ent.URI) {
+		normQuery = NormalizeAttackInput(ent.URI[qIdx+1:])
+	}
+	checkLibInj := func(labelSrc, val string) {
+		if len(val) < 3 {
+			return
+		}
+		if isSQLi, fp := libinjection.IsSQLi(val); isSQLi {
+			totalScore += 6
+			breakdowns = append(breakdowns, fmt.Sprintf("CRS-LIBINJ-SQLI(词法AST:%s fp=%s +6分)", labelSrc, string(fp)))
+			if topCat == "" || topCat == "scanner" || topSev != "critical" {
+				topCat = "sqli"
+				topSev = "critical"
+				topLabel = "SQL 注入攻击 (OWASP libinjection AST)"
+				topRuleID = "CRS-LIBINJ-SQLI"
+				topSnippet = fmt.Sprintf("[AST fp:%s] %s", string(fp), truncateStr(val, 160))
+			}
+		}
+		if len(val) >= 4 && libinjection.IsXSS(val) {
+			totalScore += 6
+			breakdowns = append(breakdowns, fmt.Sprintf("CRS-LIBINJ-XSS(词法XSS:%s +6分)", labelSrc))
+			if topCat == "" || topCat == "scanner" {
+				topCat = "xss"
+				topSev = "high"
+				topLabel = "跨站脚本攻击 (OWASP libinjection XSS)"
+				topRuleID = "CRS-LIBINJ-XSS"
+				topSnippet = fmt.Sprintf("[AST XSS] %s", truncateStr(val, 160))
+			}
+		}
+	}
+	checkLibInj("query", normQuery)
+	checkLibInj("body", normBody)
+
+	// Stage 3.B: Built-in OWASP CRS weighted signature rules
 	for _, rule := range crsRules {
 		for _, kw := range rule.keywords {
 			if strings.Contains(combined, kw) {
@@ -676,6 +841,50 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 					topSnippet = fmt.Sprintf("[%s] %s", kw, truncateStr(sample, 160))
 				}
 				break // Count at most once per CRS rule group
+			}
+		}
+	}
+
+	// Stage 3.C: Hot-synced Cloud Web CVE Rules (CVE-2024/2025/2026 & high-value exploit signatures)
+	e.cloudMu.RLock()
+	cRules := e.cloudRules
+	e.cloudMu.RUnlock()
+	for _, cr := range cRules {
+		hitPattern := ""
+		for _, tgt := range cr.Targets {
+			var hay string
+			switch tgt {
+			case "ua":
+				hay = uaLower
+			case "referer":
+				hay = normRef
+			case "body":
+				hay = normBody
+			default: // "uri"
+				hay = normURI
+			}
+			if hay == "" {
+				continue
+			}
+			for _, pat := range cr.Patterns {
+				if pat != "" && strings.Contains(hay, pat) {
+					hitPattern = pat
+					break
+				}
+			}
+			if hitPattern != "" {
+				break
+			}
+		}
+		if hitPattern != "" {
+			totalScore += cr.Score
+			breakdowns = append(breakdowns, fmt.Sprintf("%s(云端漏洞库:%s +%d分)", cr.ID, hitPattern, cr.Score))
+			if topCat == "" || cr.Score >= 6 {
+				topCat = cr.Category
+				topSev = cr.Severity
+				topLabel = cr.Label
+				topRuleID = cr.ID
+				topSnippet = fmt.Sprintf("[%s] %s", hitPattern, truncateStr(normURI, 160))
 			}
 		}
 	}
@@ -706,7 +915,11 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 	e.rateMu.Unlock()
 
 	autoBanned := false
-	if sec.AutoMitigate && sec.WAFAutoBanHits > 0 && wafHits >= sec.WAFAutoBanHits && (topSev == "critical" || topSev == "high") {
+	wafBanHits := sec.WAFAutoBanHits
+	if underAttack, _ := e.IsUnderAttackMode(); underAttack && wafBanHits > 1 {
+		wafBanHits = 1 // Tighten to instant 1-hit ban during Wartime mode
+	}
+	if sec.AutoMitigate && !sec.EmergencyPauseAllBans && wafBanHits > 0 && wafHits >= wafBanHits && (topSev == "critical" || topSev == "high") {
 		if _, err := e.fw.BlockIP(
 			ent.RemoteIP,
 			fmt.Sprintf("OWASP自动防御: %s 累计触发 %d 次 (评分 %d)", topLabel, wafHits, totalScore),
@@ -919,7 +1132,7 @@ func (e *Engine) evaluateGeoAccessControl(ent *model.LogEntry, settings model.Pa
 	}
 
 	banned := false
-	if sec.AutoMitigate {
+	if sec.AutoMitigate && !sec.EmergencyPauseAllBans {
 		if _, err := e.fw.BlockIP(ent.RemoteIP, reasonDetail, ent.SiteID, "", sec.AutoBanDurationSec); err == nil {
 			banned = true
 		}
@@ -955,7 +1168,7 @@ func (e *Engine) evaluateGeoAccessControl(ent *model.LogEntry, settings model.Pa
 func (e *Engine) handleSpoofedSpider(ent *model.LogEntry, settings model.PanelSettings) {
 	sec := settings.Security
 	banned := false
-	if sec.AutoBlockFakeSpider && sec.AutoMitigate {
+	if sec.AutoBlockFakeSpider && sec.AutoMitigate && !sec.EmergencyPauseAllBans {
 		if _, err := e.fw.BlockIP(
 			ent.RemoteIP,
 			fmt.Sprintf("伪装搜索引擎假蜘蛛拦截: 冒充 %s", ent.SpiderLabel),

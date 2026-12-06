@@ -267,7 +267,7 @@ func (m *Manager) checkBlockSafety(norm, adminClientIP string) error {
 		if adminClientIP != "" && norm == adminClientIP {
 			return fmt.Errorf("安全保护：禁止封禁你当前登录面板的 IP (%s)", adminClientIP)
 		}
-		if enricher.IsKnownPublicCDN(parsed, settings.CustomCDNBlocks) {
+		if settings.TrustedCDN && enricher.IsKnownPublicCDN(parsed, settings.CustomCDNBlocks) {
 			return fmt.Errorf("安全保护：%s 属于 CDN 边缘回源节点，封禁将导致正常访客无法访问网站", norm)
 		}
 	}
@@ -340,9 +340,9 @@ func (m *Manager) BlockSSH(target, reason string, sshPort int, durationSec int64
 	if sshPort == settings.Port {
 		return nil, errors.New("安全保护：禁止将面板端口设为 SSH 封禁端口")
 	}
-	// Mandatory anti-lockout time cap: 5 min ~ 60 min max
-	if durationSec <= 0 || durationSec > 3600 {
-		durationSec = 1800
+	// Mandatory anti-lockout time cap: 15 min ~ 24 hours max (supports 15m -> 2h -> 24h tiered recidive bans, never permanent)
+	if durationSec <= 0 || durationSec > 86400 {
+		durationSec = 900
 	}
 
 	m.mu.Lock()

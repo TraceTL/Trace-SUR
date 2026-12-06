@@ -9,6 +9,7 @@ import {
   HeartPulse,
   AlertOctagon,
   CheckCircle2,
+  Save,
 } from 'lucide-react';
 import { apiFetch, buildTimeQuery, formatUnixTime, TimeRangeState } from '../api';
 import { MotionCard } from '../components/MotionPrimitives';
@@ -26,6 +27,13 @@ export const SSLGuardPage: React.FC<{
   const [scanningSSL, setScanningSSL] = useState(false);
   const [scanningUptime, setScanningUptime] = useState(false);
   const [sshEvents, setSshEvents] = useState<any[]>([]);
+  const [sshPolicy, setSshPolicy] = useState({
+    enable_ssh_guard: true,
+    ssh_auto_ban: true,
+    ssh_tiered_ban: true,
+    ssh_max_fails: 5,
+  });
+  const [savingSSH, setSavingSSH] = useState(false);
 
   const loadAll = () => {
     apiFetch<{ items: any[] }>('/api/v1/security/ssl')
@@ -40,9 +48,40 @@ export const SSLGuardPage: React.FC<{
       .then((res) => setSshSource(res?.host_metrics?.ssh_log_source || ''))
       .catch(() => {});
 
+    apiFetch('/api/v1/settings')
+      .then((res) => {
+        const sec = res?.settings?.security;
+        if (sec) {
+          setSshPolicy({
+            enable_ssh_guard: sec.enable_ssh_guard !== false,
+            ssh_auto_ban: sec.ssh_auto_ban !== false,
+            ssh_tiered_ban: sec.ssh_tiered_ban !== false,
+            ssh_max_fails: sec.ssh_max_fails || 5,
+          });
+        }
+      })
+      .catch(() => {});
+
     apiFetch(`/api/v1/security/events?${buildTimeQuery(timeRange)}&category=ssh_brute&page=1&page_size=30`)
       .then((res) => setSshEvents(res.items || []))
       .catch(() => {});
+  };
+
+  const handleSaveSSHPolicy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingSSH(true);
+    try {
+      await apiFetch('/api/v1/security/ssh-policy', {
+        method: 'POST',
+        body: JSON.stringify(sshPolicy),
+      });
+      notify('SSH 防爆破自动封禁策略已保存并实时生效');
+      loadAll();
+    } catch (err: any) {
+      notify(err.message, true);
+    } finally {
+      setSavingSSH(false);
+    }
   };
 
   useEffect(() => {
@@ -234,16 +273,23 @@ export const SSLGuardPage: React.FC<{
         </div>
       </MotionCard>
 
-      {/* 3. Host SSH Brute-Force Protection Log (File + systemd-journald Dual Channel, Feature E) */}
+      {/* 3. Dedicated SSH Brute-Force Auto-Ban Control & Live Log */}
       <MotionCard index={2} className="overflow-hidden">
         <div className="p-5 border-b border-gdivider flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-0.5">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <TerminalSquare className="w-4 h-4 text-gblue" />
-              <h2 className="text-base font-semibold text-gtext">服务器宿主机 SSH 登录暴力破解联防记录</h2>
+              <h2 className="text-base font-semibold text-gtext">服务器宿主机 SSH 防爆破自动封禁与联防记录</h2>
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                  sshPolicy.ssh_auto_ban ? 'bg-ggreen-tint text-ggreen' : 'bg-gray-100 text-gmuted'
+                }`}
+              >
+                {sshPolicy.ssh_auto_ban ? '自动封禁已开启' : '仅审计记录'}
+              </span>
             </div>
             <p className="text-xs text-gmuted">
-              全发行版双通道只读监听：<code className="font-mono">/var/log/auth.log</code>、<code className="font-mono">/var/log/secure</code> 及 Debian 12 / Ubuntu 24+ <code className="font-mono">systemd-journald</code> 流
+              全发行版双通道只读监听：<code className="font-mono">/var/log/auth.log</code>、<code className="font-mono">/var/log/secure</code> 及 <code className="font-mono">systemd-journald</code>，独立于 Web 封禁开关，无需人工盯守
             </p>
           </div>
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-ggreen-tint text-ggreen text-xs font-medium">
@@ -251,6 +297,63 @@ export const SSLGuardPage: React.FC<{
             SSH 守护通道: {sshSource && sshSource !== 'inactive' ? sshSource : '自动就绪'}
           </span>
         </div>
+
+        {/* Dedicated SSH Auto-Ban Policy Bar */}
+        <form onSubmit={handleSaveSSHPolicy} className="p-4 bg-gsurface/70 border-b border-gdivider space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-5">
+              <label className="inline-flex items-center gap-2 font-semibold text-gtext cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sshPolicy.enable_ssh_guard}
+                  onChange={(e) => setSshPolicy({ ...sshPolicy, enable_ssh_guard: e.target.checked })}
+                  className="rounded text-gblue"
+                />
+                <span>开启 SSH 日志实时监控</span>
+              </label>
+
+              <label className="inline-flex items-center gap-2 font-semibold text-ggreen cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sshPolicy.ssh_auto_ban}
+                  onChange={(e) => setSshPolicy({ ...sshPolicy, ssh_auto_ban: e.target.checked })}
+                  className="rounded text-ggreen"
+                />
+                <span>超阈值自动封禁 SSH 端口（独立生效）</span>
+              </label>
+
+              <label className="inline-flex items-center gap-2 font-medium text-gtext cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sshPolicy.ssh_tiered_ban}
+                  onChange={(e) => setSshPolicy({ ...sshPolicy, ssh_tiered_ban: e.target.checked })}
+                  className="rounded text-gblue"
+                />
+                <span>启用阶梯封禁（第 1 次 15 分钟 → 第 2 次 2 小时 → 第 3 次 24 小时，绝不永久误锁）</span>
+              </label>
+            </div>
+
+            <div className="flex items-center gap-2.5">
+              <span className="text-gmuted">5 分钟失败阈值:</span>
+              <input
+                type="number"
+                min={2}
+                max={50}
+                value={sshPolicy.ssh_max_fails}
+                onChange={(e) => setSshPolicy({ ...sshPolicy, ssh_max_fails: Number(e.target.value) })}
+                className="g-input !w-20 !py-1 text-center font-mono bg-white"
+              />
+              <span className="text-gmuted">次</span>
+              <button type="submit" disabled={savingSSH} className="g-btn-primary !py-1.5 !px-3.5 !text-xs">
+                <Save className="w-3.5 h-3.5" />
+                {savingSSH ? '保存中...' : '保存 SSH 策略'}
+              </button>
+            </div>
+          </div>
+          <div className="text-[11px] text-gmuted">
+            🛡️ 防锁死承诺：已登录本面板的管理员 IP、全局白名单 IP 及本机回环地址享有永久免死保护；仅对连续爆破者限时拦截 SSH 端口并自动到期释放。
+          </div>
+        </form>
 
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs tabular-nums">

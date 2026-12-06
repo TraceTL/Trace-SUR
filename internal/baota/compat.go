@@ -14,23 +14,25 @@ import (
 )
 
 const (
-	BaotaPanelDir       = "/www/server/panel"
-	BaotaVhostNginxDir  = "/www/server/panel/vhost/nginx"
-	BaotaLogsDir        = "/www/wwwlogs"
-	TraceCDNRealIPConf  = "/www/server/panel/vhost/nginx/00_trace_cdn_realip.conf"
+	BaotaPanelDir           = "/www/server/panel"
+	BaotaVhostNginxDir      = "/www/server/panel/vhost/nginx"
+	BaotaLogsDir            = "/www/wwwlogs"
+	TraceCDNRealIPConf      = "/www/server/panel/vhost/nginx/00_trace_cdn_realip.conf"
+	TraceEmergencyLimitConf = "/www/server/panel/vhost/nginx/00_trace_emergency_limit.conf"
 )
 
-// DetectEnv inspects Baota Panel installation, panel port, SSH port, and CDN real_ip config state.
+// DetectEnv inspects Baota Panel installation, panel port, SSH port, CDN real_ip, and emergency limit shield state.
 func DetectEnv(compatEnabled bool, directCDNHits int64) model.BaotaEnvStatus {
 	st := model.BaotaEnvStatus{
-		CompatEnabled:     compatEnabled,
-		PanelDir:          BaotaPanelDir,
-		PanelPort:         8888,
-		SSHPort:           detectSSHPort(),
-		VhostDir:          BaotaVhostNginxDir,
-		LogsDir:           BaotaLogsDir,
-		CDNRealIPConfPath: TraceCDNRealIPConf,
-		DirectCDNHits:     directCDNHits,
+		CompatEnabled:          compatEnabled,
+		PanelDir:               BaotaPanelDir,
+		PanelPort:              8888,
+		SSHPort:                detectSSHPort(),
+		VhostDir:               BaotaVhostNginxDir,
+		LogsDir:                BaotaLogsDir,
+		CDNRealIPConfPath:      TraceCDNRealIPConf,
+		EmergencyLimitConfPath: TraceEmergencyLimitConf,
+		DirectCDNHits:          directCDNHits,
 	}
 	if info, err := os.Stat(BaotaPanelDir); err == nil && info.IsDir() {
 		st.Detected = true
@@ -45,6 +47,9 @@ func DetectEnv(compatEnabled bool, directCDNHits int64) model.BaotaEnvStatus {
 	}
 	if _, err := os.Stat(TraceCDNRealIPConf); err == nil {
 		st.CDNRealIPActive = true
+	}
+	if _, err := os.Stat(TraceEmergencyLimitConf); err == nil {
+		st.EmergencyLimitActive = true
 	}
 	return st
 }
@@ -120,6 +125,57 @@ func ApplyBaotaCDNRealIP(enable bool, customCIDRs []string) error {
 		return fmt.Errorf("nginx -t 语法校验未通过（可能未编译 http_realip_module），已自动无痕回滚: %s", string(out))
 	}
 
+	if out, err := exec.Command(nginxBin, "-s", "reload").CombinedOutput(); err != nil {
+		return fmt.Errorf("Nginx 平滑重载失败: %s", string(out))
+	}
+	return nil
+}
+
+// BuildEmergencyLimitSnippet generates a standalone http-level Nginx per-IP connection shield against Slowloris & floods.
+func BuildEmergencyLimitSnippet(perIPConn int) string {
+	if perIPConn < 16 {
+		perIPConn = 64
+	}
+	return fmt.Sprintf(`# Managed by Trace Security Panel (Standalone Baota Per-IP Connection Shield)
+# Zero-intrusion include; never touches existing site .conf files.
+limit_conn_zone $binary_remote_addr zone=trace_perip_conn:10m;
+limit_conn trace_perip_conn %d;
+limit_conn_status 429;
+client_body_timeout 12s;
+client_header_timeout 12s;
+`, perIPConn)
+}
+
+// ApplyBaotaEmergencyLimit writes or removes 00_trace_emergency_limit.conf with mandatory nginx -t rollback safety.
+func ApplyBaotaEmergencyLimit(enable bool, perIPConn int) error {
+	if runtime.GOOS != "linux" {
+		return fmt.Errorf("当前非 Linux 环境，仅供预览护盾配置片段")
+	}
+	if _, err := os.Stat(BaotaVhostNginxDir); err != nil {
+		return fmt.Errorf("未检测到宝塔 Nginx vhost 目录 (%s)", BaotaVhostNginxDir)
+	}
+	nginxBin := findNginxBinary()
+	if nginxBin == "" {
+		return fmt.Errorf("未找到 Nginx 可执行文件，无法执行语法预检")
+	}
+
+	if !enable {
+		_ = os.Remove(TraceEmergencyLimitConf)
+		if out, err := exec.Command(nginxBin, "-t").CombinedOutput(); err != nil {
+			return fmt.Errorf("移除后 nginx -t 异常: %s", string(out))
+		}
+		_ = exec.Command(nginxBin, "-s", "reload").Run()
+		return nil
+	}
+
+	content := BuildEmergencyLimitSnippet(perIPConn)
+	if err := os.WriteFile(TraceEmergencyLimitConf, []byte(content), 0644); err != nil {
+		return fmt.Errorf("写入并发护盾配置失败: %w", err)
+	}
+	if out, err := exec.Command(nginxBin, "-t").CombinedOutput(); err != nil {
+		_ = os.Remove(TraceEmergencyLimitConf)
+		return fmt.Errorf("nginx -t 语法预检未通过，已自动无痕回滚删除: %s", string(out))
+	}
 	if out, err := exec.Command(nginxBin, "-s", "reload").CombinedOutput(); err != nil {
 		return fmt.Errorf("Nginx 平滑重载失败: %s", string(out))
 	}

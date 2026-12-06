@@ -12,6 +12,13 @@ import {
   FileSearch,
   ShieldCheck,
   Sliders,
+  CloudDownload,
+  FolderSearch,
+  PauseCircle,
+  PlayCircle,
+  RefreshCw,
+  CheckCircle2,
+  AlertOctagon,
 } from 'lucide-react';
 import chinaGeo from '../maps/china.json';
 import worldGeo from '../maps/world.json';
@@ -40,7 +47,7 @@ function ensureMapsRegistered() {
   mapsRegistered = true;
 }
 
-type SecuritySubView = 'posture' | 'rules' | 'whitelist';
+type SecuritySubView = 'posture' | 'vulns' | 'rules' | 'whitelist';
 
 export const SecurityPage: React.FC<{
   siteId: string;
@@ -58,6 +65,11 @@ export const SecurityPage: React.FC<{
   const [events, setEvents] = useState<any[]>([]);
   const [eventsTotal, setEventsTotal] = useState(0);
   const [catFilter, setCatFilter] = useState('all');
+  const [webshells, setWebshells] = useState<any[]>([]);
+  const [webshellDirs, setWebshellDirs] = useState<string[]>(['/www/wwwroot']);
+  const [scanningWS, setScanningWS] = useState(false);
+  const [syncingRules, setSyncingRules] = useState(false);
+  const [togglingEmerg, setTogglingEmerg] = useState(false);
 
   const loadAll = () => {
     const q = `${buildTimeQuery(timeRange)}&site_id=${encodeURIComponent(siteId)}`;
@@ -71,6 +83,85 @@ export const SecurityPage: React.FC<{
         setEventsTotal(res.total || 0);
       })
       .catch(() => {});
+
+    apiFetch<{ items: any[]; dirs?: string[] }>('/api/v1/security/webshells')
+      .then((res) => {
+        setWebshells(res.items || []);
+        if (res.dirs && res.dirs.length > 0) setWebshellDirs(res.dirs);
+      })
+      .catch(() => {});
+  };
+
+  const handleToggleWartime = async () => {
+    setTogglingEmerg(true);
+    try {
+      const curMode = posture?.policy?.emergency_mode || 'auto';
+      const nextMode = curMode === 'forced_on' ? 'auto' : 'forced_on';
+      await apiFetch('/api/v1/security/emergency', {
+        method: 'POST',
+        body: JSON.stringify({ emergency_mode: nextMode }),
+      });
+      notify(nextMode === 'forced_on' ? '⚡ 已强制开启「战时严防模式」：CC 突发阈值收紧 50%，WAF 1 次即封' : '🛡️ 已退出强制战时模式，恢复平时/战时全自动切换');
+      loadAll();
+    } catch (e: any) {
+      notify(e.message, true);
+    } finally {
+      setTogglingEmerg(false);
+    }
+  };
+
+  const handleTogglePauseBans = async () => {
+    setTogglingEmerg(true);
+    try {
+      const paused = !!posture?.policy?.emergency_pause_all_bans;
+      await apiFetch('/api/v1/security/emergency', {
+        method: 'POST',
+        body: JSON.stringify({ emergency_pause_all_bans: !paused }),
+      });
+      notify(!paused ? '🛑 已触发紧急熔断：全部自动封禁已立即暂停（仅记录告警）' : '✅ 已解除紧急熔断，自动防火墙拦截恢复正常');
+      loadAll();
+    } catch (e: any) {
+      notify(e.message, true);
+    } finally {
+      setTogglingEmerg(false);
+    }
+  };
+
+  const handleSyncCloudRules = async () => {
+    setSyncingRules(true);
+    try {
+      const res = await apiFetch<{ status: any; warning?: string }>('/api/v1/security/cloud-rules/sync', {
+        method: 'POST',
+        body: '{}',
+      });
+      if (res.warning) {
+        notify(`云端镜像暂不可达，已继续使用本地基线库 (${res.status?.version || ''})`, true);
+      } else {
+        notify(`已热同步云端规则库 ${res.status?.version || ''} (${res.status?.rule_count || 0} 组 CVE + ${res.status?.scanner_count || 0} 扫描器)`);
+      }
+      loadAll();
+    } catch (e: any) {
+      notify(e.message, true);
+    } finally {
+      setSyncingRules(false);
+    }
+  };
+
+  const handleScanWebshells = async () => {
+    setScanningWS(true);
+    try {
+      const res = await apiFetch<{ items: any[]; scanned_files: number }>('/api/v1/security/webshells/scan', {
+        method: 'POST',
+        body: '{}',
+      });
+      setWebshells(res.items || []);
+      notify(`只读扫描完成：共核查 ${res.scanned_files || 0} 个脚本文件，发现 ${res.items?.length || 0} 个可疑后门`);
+      loadAll();
+    } catch (e: any) {
+      notify(e.message, true);
+    } finally {
+      setScanningWS(false);
+    }
   };
 
   useEffect(() => {
@@ -310,7 +401,12 @@ export const SecurityPage: React.FC<{
   }, [posture]);
 
   const net = posture?.network || {};
-  const underAttack = net.under_cc_attack || net.under_syn_flood;
+  const wartimeActive = !!posture?.under_attack_mode;
+  const wartimeReason = posture?.under_attack_reason || '';
+  const forcedWartime = posture?.policy?.emergency_mode === 'forced_on';
+  const pauseAllBans = !!posture?.policy?.emergency_pause_all_bans;
+  const cloudRules = posture?.cloud_rules || {};
+  const underAttack = net.under_cc_attack || net.under_syn_flood || wartimeActive;
   const rankRegions = mapMode === 'china' ? posture?.china_provinces || [] : posture?.world_countries || [];
   const maxRank = rankRegions[0]?.requests || 1;
   const sensLevel = posture?.policy?.sensitivity_level || 'balanced';
@@ -325,74 +421,290 @@ export const SecurityPage: React.FC<{
 
   return (
     <div className="space-y-5">
-      {/* Real-time L3/L4 + L7 Security Status Banner + Sub-view Switcher */}
-      <MotionCard index={0} className="p-5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3.5">
-          <div
-            className={`w-11 h-11 rounded-2xl flex items-center justify-center ${
-              underAttack ? 'bg-gred-tint text-gred animate-pulse' : 'bg-ggreen-tint text-ggreen'
-            }`}
-          >
-            {underAttack ? <Flame className="w-6 h-6" /> : <Radar className="w-6 h-6" />}
+      {/* Emergency Kill-Switch Alert Banner */}
+      {pauseAllBans && (
+        <div className="p-3.5 rounded-2xl bg-gyellow-tint border border-gyellow/50 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2 font-semibold text-[#8A4B00]">
+            <PauseCircle className="w-4 h-4 shrink-0" />
+            <span>紧急熔断保护已开启：全部自动封禁已暂停（Web / CC / GeoIP / SSH 均仅记录告警不拉黑），可随时一键恢复！</span>
           </div>
-          <div>
-            <div className="flex items-center flex-wrap gap-2">
-              <h2 className="text-base font-semibold text-gtext">
-                {underAttack ? '⚠️ 正在遭受实时流量洪泛冲击' : 'CrowdSec + OWASP CRS 双核威胁雷达运行中'}
-              </h2>
-              <span
-                className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
-                  posture?.policy?.auto_mitigate ? 'bg-gblue-tint text-gblue' : 'bg-gray-100 text-gmuted'
-                }`}
-              >
-                {posture?.policy?.auto_mitigate ? '自动防火墙联防已开启' : '仅监测告警模式'}
-              </span>
-              <span className="px-2 py-0.5 rounded-full bg-ggreen-tint text-ggreen text-[11px] font-medium">
-                {sensLabel}
-              </span>
+          <button
+            type="button"
+            disabled={togglingEmerg}
+            onClick={handleTogglePauseBans}
+            className="g-btn-primary !py-1 !px-3.5 !text-xs"
+          >
+            <PlayCircle className="w-3.5 h-3.5" />
+            恢复自动封禁
+          </button>
+        </div>
+      )}
+
+      {/* Real-time L3/L4 + L7 Security Status Banner + Emergency Master Controls + Sub-view Switcher */}
+      <MotionCard index={0} className="p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5">
+            <div
+              className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 ${
+                underAttack ? 'bg-gred-tint text-gred animate-pulse' : 'bg-ggreen-tint text-ggreen'
+              }`}
+            >
+              {underAttack ? <Flame className="w-6 h-6" /> : <Radar className="w-6 h-6" />}
             </div>
-            <p className="text-xs text-gmuted mt-0.5">
-              100% 真实生产流量检测：自动剥离静态资源与搜索引擎蜘蛛，融合令牌桶突发确认与异常累积评分防误判
-            </p>
+            <div>
+              <div className="flex items-center flex-wrap gap-2">
+                <h2 className="text-base font-semibold text-gtext">
+                  {wartimeActive ? '⚡ 战时严防模式激活中' : 'OWASP libinjection + 云端 CVE 双核防御运行中'}
+                </h2>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                    wartimeActive ? 'bg-gred-tint text-gred' : 'bg-ggreen-tint text-ggreen'
+                  }`}
+                >
+                  {wartimeActive ? '⚡ 战时严防模式' : '🛡️ 平时宽松低误报'}
+                </span>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                    posture?.policy?.auto_mitigate && !pauseAllBans
+                      ? 'bg-gblue-tint text-gblue'
+                      : 'bg-gray-100 text-gmuted'
+                  }`}
+                >
+                  {pauseAllBans
+                    ? '自动封禁已紧急暂停'
+                    : posture?.policy?.auto_mitigate
+                    ? '自动防火墙联防已开启'
+                    : '仅监测告警模式'}
+                </span>
+                <span className="px-2 py-0.5 rounded-full bg-gsurface border border-gdivider text-gmuted text-[11px] font-medium">
+                  {sensLabel}
+                </span>
+                {cloudRules?.version && (
+                  <span className="px-2 py-0.5 rounded-full bg-gblue-tint/70 text-gblue text-[11px] font-mono">
+                    漏洞库 {cloudRules.version} ({cloudRules.rule_count || 0} CVE)
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-gmuted mt-0.5">
+                {wartimeActive && wartimeReason
+                  ? `${wartimeReason} · CC 突发阈值自动收紧 50%，高危 WAF 1 次命中即拉黑`
+                  : '平时采用词法 AST 引擎 + 宽松突发容忍零误封；遭遇高并发/5xx 激增/SYN 洪泛时秒级切入战时严防并自动开启内核 SYN Cookies'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={togglingEmerg}
+              onClick={handleToggleWartime}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition ${
+                forcedWartime
+                  ? 'bg-gred text-white border-gred hover:opacity-90'
+                  : 'bg-white border-gred/40 text-gred hover:bg-gred-tint'
+              }`}
+            >
+              <Flame className="w-3.5 h-3.5" />
+              {forcedWartime ? '退出强制战时严防' : '⚡ 一键战时严防'}
+            </button>
+
+            <button
+              type="button"
+              disabled={togglingEmerg}
+              onClick={handleTogglePauseBans}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition ${
+                pauseAllBans
+                  ? 'bg-[#B06000] text-white border-[#B06000]'
+                  : 'bg-white border-gborder text-gtext hover:bg-gsurface'
+              }`}
+            >
+              {pauseAllBans ? <PlayCircle className="w-3.5 h-3.5" /> : <PauseCircle className="w-3.5 h-3.5 text-gred" />}
+              {pauseAllBans ? '恢复全部自动封禁' : '🛑 紧急暂停自动封禁'}
+            </button>
           </div>
         </div>
 
-        <SlidingTabs
-          layoutId="security-center-subview"
-          size="xs"
-          value={subView}
-          onChange={setSubView}
-          options={[
-            {
-              key: 'posture',
-              label: (
-                <>
-                  <Radar className="w-3.5 h-3.5" />
-                  实时攻击态势与审计
-                </>
-              ),
-            },
-            {
-              key: 'rules',
-              label: (
-                <>
-                  <Sliders className="w-3.5 h-3.5" />
-                  自定义防御规则
-                </>
-              ),
-            },
-            {
-              key: 'whitelist',
-              label: (
-                <>
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  白名单管理中心
-                </>
-              ),
-            },
-          ]}
-        />
+        <div className="pt-2 border-t border-gdivider flex flex-wrap items-center justify-between gap-3">
+          <SlidingTabs
+            layoutId="security-center-subview"
+            size="xs"
+            value={subView}
+            onChange={setSubView}
+            options={[
+              {
+                key: 'posture',
+                label: (
+                  <>
+                    <Radar className="w-3.5 h-3.5" />
+                    实时攻击态势与审计
+                  </>
+                ),
+              },
+              {
+                key: 'vulns',
+                label: (
+                  <>
+                    <CloudDownload className="w-3.5 h-3.5" />
+                    漏洞库与后门巡检
+                    {webshells.length > 0 && (
+                      <span className="ml-1 px-1.5 py-0.2 rounded-full bg-gred text-white text-[10px]">
+                        {webshells.length}
+                      </span>
+                    )}
+                  </>
+                ),
+              },
+              {
+                key: 'rules',
+                label: (
+                  <>
+                    <Sliders className="w-3.5 h-3.5" />
+                    自定义防御规则
+                  </>
+                ),
+              },
+              {
+                key: 'whitelist',
+                label: (
+                  <>
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    白名单管理中心
+                  </>
+                ),
+              },
+            ]}
+          />
+        </div>
       </MotionCard>
+
+      {subView === 'vulns' && (
+        <div className="space-y-5">
+          {/* Card 1: OWASP libinjection + Cloud CVE Rule Hot-Sync */}
+          <MotionCard index={1} className="p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gdivider pb-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <CloudDownload className="w-4 h-4 text-gblue" />
+                  <h3 className="text-sm font-semibold text-gtext">OWASP libinjection AST 引擎与云端 CVE 规则热同步</h3>
+                </div>
+                <p className="text-xs text-gmuted mt-0.5">
+                  仅同步开源 Web CVE 漏洞规则与 OWASP CRS 扫描器特征（绝不订阅第三方 IP 黑名单避免公网误封），每 12 小时自动通过国内可达镜像增量更新，断网自动回退内置基线
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleSyncCloudRules}
+                disabled={syncingRules}
+                className="g-btn-primary !text-xs"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingRules ? 'animate-spin' : ''}`} />
+                {syncingRules ? '正在同步云端镜像...' : '立即同步云端最新漏洞库'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5 text-xs">
+              <div className="p-3.5 rounded-xl bg-gsurface border border-gdivider">
+                <div className="text-gmuted">词法 AST 分析内核</div>
+                <div className="font-semibold text-ggreen mt-1">OWASP libinjection-go v0.3.7</div>
+                <div className="text-[11px] text-gmuted mt-0.5">语义级识别变体 SQLi / XSS</div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-gsurface border border-gdivider">
+                <div className="text-gmuted">云端 CVE 规则库版本</div>
+                <div className="font-mono font-semibold text-gblue mt-1">{cloudRules.version || '内置基线'}</div>
+                <div className="text-[11px] text-gmuted mt-0.5">已加载 {cloudRules.rule_count || 0} 组高危 CVE 规则</div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-gsurface border border-gdivider">
+                <div className="text-gmuted">OWASP CRS 扫描器特征</div>
+                <div className="font-semibold text-gtext mt-1">{cloudRules.scanner_count || 0} 条云端 UA + 12 条内置</div>
+                <div className="text-[11px] text-gmuted mt-0.5">来源: {cloudRules.source || '内置基线'}</div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-gsurface border border-gdivider">
+                <div className="text-gmuted">最近同步时间</div>
+                <div className="font-mono font-semibold text-gtext mt-1">
+                  {cloudRules.last_sync_at ? formatUnixTime(cloudRules.last_sync_at) : '随面板启动加载'}
+                </div>
+                <div className="text-[11px] text-gmuted mt-0.5 truncate" title={cloudRules.last_error || '运行正常'}>
+                  {cloudRules.last_error || '✓ 状态正常 · 12 小时自动巡检'}
+                </div>
+              </div>
+            </div>
+          </MotionCard>
+
+          {/* Card 2: Read-Only /www/wwwroot WebShell Monitor */}
+          <MotionCard index={2} className="overflow-hidden">
+            <div className="p-5 border-b border-gdivider flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <FolderSearch className="w-4 h-4 text-gred" />
+                  <h3 className="text-sm font-semibold text-gtext">网站目录 WebShell 木马只读实时监控与巡检</h3>
+                  <span className="px-2.5 py-0.5 rounded-full bg-ggreen-tint text-ggreen text-[11px] font-semibold">
+                    100% 只读巡检 · 绝不擅自删文件
+                  </span>
+                </div>
+                <p className="text-xs text-gmuted mt-0.5">
+                  基于 <code className="font-mono">fsnotify</code> 实时监听 <code className="font-mono">{webshellDirs.join(', ')}</code> 新增/修改脚本（每 30 分钟全盘复查），精准捕获 PHP 一句话木马、冰蝎、哥斯拉、蚁剑、JSP/ASP 后门
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleScanWebshells}
+                disabled={scanningWS}
+                className="g-btn-secondary !text-xs"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-gblue ${scanningWS ? 'animate-spin' : ''}`} />
+                {scanningWS ? '正在只读扫描...' : '立即扫描 /www/wwwroot 后门'}
+              </button>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs tabular-nums">
+                <thead className="bg-gsurface border-b border-gdivider text-gmuted">
+                  <tr>
+                    <th className="py-3 px-5">可疑文件路径</th>
+                    <th className="py-3 px-4">命中木马特征规则</th>
+                    <th className="py-3 px-4">风险等级</th>
+                    <th className="py-3 px-4">可疑代码片段</th>
+                    <th className="py-3 px-5 text-right">发现时间</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gdivider">
+                  {webshells.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-10 text-center text-ggreen font-medium">
+                        <span className="inline-flex items-center gap-1.5">
+                          <CheckCircle2 className="w-4 h-4" />
+                          网站目录安全洁净，未发现疑似 WebShell 后门脚本
+                        </span>
+                      </td>
+                    </tr>
+                  ) : (
+                    webshells.map((ws) => (
+                      <tr key={ws.id || ws.file_path} className="hover:bg-gred-tint/15">
+                        <td className="py-3 px-5 font-mono font-semibold text-gred break-all">{ws.file_path}</td>
+                        <td className="py-3 px-4 font-medium text-gtext">{ws.rule_name}</td>
+                        <td className="py-3 px-4">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gred-tint text-gred text-[10px] font-bold">
+                            <AlertOctagon className="w-3 h-3" />
+                            {String(ws.severity || 'CRITICAL').toUpperCase()}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 max-w-md">
+                          <code className="block bg-gsurface px-2 py-1 rounded font-mono text-[11px] truncate" title={ws.snippet}>
+                            {ws.snippet}
+                          </code>
+                        </td>
+                        <td className="py-3 px-5 text-right text-gmuted whitespace-nowrap">
+                          {formatUnixTime(ws.detected_at)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </MotionCard>
+        </div>
+      )}
 
       {subView === 'rules' && <CustomRulesPanel refreshTick={refreshTick} notify={notify} />}
 
@@ -537,6 +849,7 @@ export const SecurityPage: React.FC<{
                   { k: 'scanner', l: '扫描器/假蜘蛛' },
                   { k: 'geo_block', l: '地域封禁' },
                   { k: 'tamper', l: '网页篡改' },
+                  { k: 'webshell', l: 'WebShell 后门' },
                   { k: 'custom_rule', l: '自定义规则' },
                   { k: 'ssh_brute', l: 'SSH 爆破' },
                 ].map((item) => (

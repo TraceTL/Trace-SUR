@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/pquerna/otp/totp"
 
 	"trace-panel/assets"
 	"trace-panel/internal/collector"
@@ -222,9 +226,15 @@ func TestFullTracePanelEndToEnd(t *testing.T) {
 	if cfRealIP != "203.0.113.55" {
 		t.Fatalf("expected right-to-left Cloudflare hop strip to yield 203.0.113.55, got %s", cfRealIP)
 	}
+	// Enable TrustedCDN explicitly to verify CDN edge IP anti-ban protection
+	sCDN := store.GetSettings()
+	sCDN.TrustedCDN = true
+	_ = store.SaveSettings(sCDN)
 	if _, err := fw.BlockIP("104.21.56.88", "test cdn ban", "all", "", 600); err == nil {
-		t.Fatalf("expected firewall to refuse banning Cloudflare CDN edge IP 104.21.56.88")
+		t.Fatalf("expected firewall to refuse banning Cloudflare CDN edge IP 104.21.56.88 when TrustedCDN=true")
 	}
+	sCDN.TrustedCDN = false
+	_ = store.SaveSettings(sCDN)
 
 	// 7. Verify OWASP CRS Anti-False-Positive vs Real Attack (#3)
 	rule := storage.DefaultFilterRule()
@@ -300,13 +310,13 @@ func TestFullTracePanelEndToEnd(t *testing.T) {
 	if _, err := fw.BlockIP("198.51.100.10", "accidental cc trigger", "all", "", 3600); err == nil {
 		t.Fatalf("expected 24h dynamic admin anti-lockout pool to refuse banning logged-in admin IP 198.51.100.10")
 	}
-	// (b) SSH Jail time-cap enforcement: permanent (0s) or 99999s must be capped <= 3600s
+	// (b) SSH Jail time-cap enforcement: permanent (0s) or >24h must be capped <= 86400s (supports 15m->2h->24h tiered strikes)
 	sshRec, err := fw.BlockSSH("203.0.113.199", "ssh brute test", 22, 0)
 	if err != nil {
 		t.Fatalf("BlockSSH failed: %v", err)
 	}
-	if sshRec.ExpiresAt == 0 || (sshRec.ExpiresAt-sshRec.CreatedAt) > 3600 {
-		t.Fatalf("expected SSH jail ban to be strictly time-capped <= 3600s, got %+v", sshRec)
+	if sshRec.ExpiresAt == 0 || (sshRec.ExpiresAt-sshRec.CreatedAt) > 86400 {
+		t.Fatalf("expected SSH jail ban to be strictly time-capped <= 86400s, got %+v", sshRec)
 	}
 
 	// (c) CSRF Cross-Origin Forged Request Rejection
@@ -418,5 +428,115 @@ func TestFullTracePanelEndToEnd(t *testing.T) {
 	wUptime := authedReq("GET", "/api/v1/security/uptime", "")
 	if wUptime.Code != http.StatusOK {
 		t.Fatalf("expected /api/v1/security/uptime 200 OK, got %d", wUptime.Code)
+	}
+
+	// 13. v2.3.0 Verification: OWASP libinjection-go AST, Cloud CVE, Tiered SSH, Wartime Emergency, 2FA TOTP, Audit Logs, Read-Only WebShell
+	// (a) OWASP libinjection-go AST SQLi detection on novel syntax + Cloud CVE rule hit
+	astSQLiLine := `{"ts":` + nowStr + `.0,"ip":"198.51.100.231","port":55001,"host":"www.trace-cloud.cn","method":"GET","uri":"/search?id=1'%20AND%201=1--","status":200,"bytes":512,"rt":0.01,"ua":"Mozilla/5.0"}`
+	if ent, ok := parser.ParseAccessLine("local", "site_demo_portal", "www.trace-cloud.cn", astSQLiLine, rule, true); ok {
+		sec.InspectEntry(ent)
+	}
+	wAstEv := authedReq("GET", "/api/v1/security/events?range=30d&ip=198.51.100.231", "")
+	if !strings.Contains(wAstEv.Body.String(), "CRS-LIBINJ-SQLI") {
+		t.Fatalf("expected OWASP libinjection-go AST engine to flag 198.51.100.231 with CRS-LIBINJ-SQLI, got: %s", wAstEv.Body.String())
+	}
+
+	cveLine := `{"ts":` + nowStr + `.0,"ip":"198.51.100.232","port":55002,"host":"www.trace-cloud.cn","method":"POST","uri":"/cgi-bin/php-cgi.exe?%ADd+allow_url_include%3d1","status":404,"bytes":128,"rt":0.01,"ua":"Mozilla/5.0"}`
+	if ent, ok := parser.ParseAccessLine("local", "site_demo_portal", "www.trace-cloud.cn", cveLine, rule, true); ok {
+		sec.InspectEntry(ent)
+	}
+	wCveEv := authedReq("GET", "/api/v1/security/events?range=30d&ip=198.51.100.232", "")
+	if !strings.Contains(wCveEv.Body.String(), "CVE-2024-4577") {
+		t.Fatalf("expected Cloud CVE rule CVE-2024-4577 to trigger for 198.51.100.232, got: %s", wCveEv.Body.String())
+	}
+
+	// (b) Tiered SSH Recidive Ban Strikes (15m -> 2h -> 24h) + Dedicated SSH Policy API
+	s1, d1 := store.NextSSHBanStrike("198.51.100.240")
+	s2, d2 := store.NextSSHBanStrike("198.51.100.240")
+	s3, d3 := store.NextSSHBanStrike("198.51.100.240")
+	if s1 != 1 || d1 != 900 || s2 != 2 || d2 != 7200 || s3 != 3 || d3 != 86400 {
+		t.Fatalf("expected tiered SSH strikes (1,900),(2,7200),(3,86400), got (%d,%d),(%d,%d),(%d,%d)", s1, d1, s2, d2, s3, d3)
+	}
+	wSSHPol := authedReq("POST", "/api/v1/security/ssh-policy", `{"enable_ssh_guard":true,"ssh_auto_ban":true,"ssh_tiered_ban":true,"ssh_max_fails":6}`)
+	if wSSHPol.Code != http.StatusOK || store.GetSettings().Security.SSHMaxFails != 6 {
+		t.Fatalf("POST /api/v1/security/ssh-policy failed (%d): %s", wSSHPol.Code, wSSHPol.Body.String())
+	}
+
+	// (c) Emergency Peacetime/Wartime Mode & Pause-All-Bans Kill Switch
+	wEmOn := authedReq("POST", "/api/v1/security/emergency", `{"emergency_mode":"forced_on","emergency_pause_all_bans":true}`)
+	if wEmOn.Code != http.StatusOK || !strings.Contains(wEmOn.Body.String(), `"under_attack_mode":true`) || !strings.Contains(wEmOn.Body.String(), `"emergency_pause_all_bans":true`) {
+		t.Fatalf("emergency forced_on failed (%d): %s", wEmOn.Code, wEmOn.Body.String())
+	}
+	wEmOff := authedReq("POST", "/api/v1/security/emergency", `{"emergency_mode":"forced_off","emergency_pause_all_bans":false}`)
+	if wEmOff.Code != http.StatusOK || !strings.Contains(wEmOff.Body.String(), `"under_attack_mode":false`) {
+		t.Fatalf("emergency forced_off failed (%d): %s", wEmOff.Code, wEmOff.Body.String())
+	}
+	_ = authedReq("POST", "/api/v1/security/emergency", `{"emergency_mode":"auto","emergency_pause_all_bans":false}`)
+
+	// (d) 2FA TOTP Setup -> Enable -> Login 2-Step -> Disable + Admin Audit Logs
+	w2FASetup := authedReq("POST", "/api/v1/auth/2fa/setup", `{}`)
+	if w2FASetup.Code != http.StatusOK || !strings.Contains(w2FASetup.Body.String(), "data:image/png;base64,") {
+		t.Fatalf("2FA setup failed (%d): %s", w2FASetup.Code, w2FASetup.Body.String())
+	}
+	var setupResp struct {
+		Secret string `json:"secret"`
+	}
+	_ = json.Unmarshal(w2FASetup.Body.Bytes(), &setupResp)
+	validCode, err := totp.GenerateCode(setupResp.Secret, time.Now())
+	if err != nil {
+		t.Fatalf("totp.GenerateCode failed: %v", err)
+	}
+	w2FAEnable := authedReq("POST", "/api/v1/auth/2fa/enable", `{"secret":"`+setupResp.Secret+`","code":"`+validCode+`"}`)
+	if w2FAEnable.Code != http.StatusOK {
+		t.Fatalf("2FA enable failed (%d): %s", w2FAEnable.Code, w2FAEnable.Body.String())
+	}
+	// Step 1 login without TOTP code returns require_2fa: true
+	reqLoginStep1 := httptest.NewRequest("POST", "/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"AdminPass2026"}`))
+	reqLoginStep1.RemoteAddr = "198.51.100.10:51235"
+	for _, c := range cookies {
+		reqLoginStep1.AddCookie(c)
+	}
+	wL1 := httptest.NewRecorder()
+	handler.ServeHTTP(wL1, reqLoginStep1)
+	if wL1.Code != http.StatusOK || !strings.Contains(wL1.Body.String(), `"require_2fa":true`) {
+		t.Fatalf("expected require_2fa:true on step-1 login, got (%d): %s", wL1.Code, wL1.Body.String())
+	}
+	// Step 2 login with valid TOTP code succeeds
+	validCode2, _ := totp.GenerateCode(setupResp.Secret, time.Now())
+	reqLoginStep2 := httptest.NewRequest("POST", "/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"AdminPass2026","totp_code":"`+validCode2+`"}`))
+	reqLoginStep2.RemoteAddr = "198.51.100.10:51236"
+	for _, c := range cookies {
+		reqLoginStep2.AddCookie(c)
+	}
+	wL2 := httptest.NewRecorder()
+	handler.ServeHTTP(wL2, reqLoginStep2)
+	if wL2.Code != http.StatusOK || !strings.Contains(wL2.Body.String(), `"token"`) {
+		t.Fatalf("expected 2FA step-2 login to succeed, got (%d): %s", wL2.Code, wL2.Body.String())
+	}
+	// Disable 2FA
+	w2FADisable := authedReq("POST", "/api/v1/auth/2fa/disable", `{"password":"AdminPass2026","code":"`+validCode2+`"}`)
+	if w2FADisable.Code != http.StatusOK || store.GetSettings().TOTPEnabled {
+		t.Fatalf("2FA disable failed (%d): %s", w2FADisable.Code, w2FADisable.Body.String())
+	}
+	// Verify Admin Audit Logs captured events
+	wAudit := authedReq("GET", "/api/v1/security/audit-logs?limit=20", "")
+	if wAudit.Code != http.StatusOK || !strings.Contains(wAudit.Body.String(), "2fa_enabled") {
+		t.Fatalf("expected admin audit logs to contain 2fa_enabled, got (%d): %s", wAudit.Code, wAudit.Body.String())
+	}
+
+	// (e) Read-Only WebShell Monitor: flags evil.php, ignores benign.php, NEVER deletes files
+	wsDir := t.TempDir()
+	benignFile := filepath.Join(wsDir, "index.php")
+	evilFile := filepath.Join(wsDir, "shell_backdoor.php")
+	_ = os.WriteFile(benignFile, []byte("<?php echo 'Welcome to Trace'; ?>"), 0644)
+	_ = os.WriteFile(evilFile, []byte("<?php @eval($_POST['x']); ?>"), 0644)
+
+	wsPayload, _ := json.Marshal(map[string]string{"extra_dir": wsDir})
+	wWS := authedReq("POST", "/api/v1/security/webshells/scan", string(wsPayload))
+	if wWS.Code != http.StatusOK || !strings.Contains(wWS.Body.String(), "shell_backdoor.php") || strings.Contains(wWS.Body.String(), "index.php") {
+		t.Fatalf("expected read-only webshell scan to detect shell_backdoor.php only, got (%d): %s", wWS.Code, wWS.Body.String())
+	}
+	if _, err := os.Stat(evilFile); err != nil {
+		t.Fatalf("read-only guarantee violated: webshell scanner deleted file %s!", evilFile)
 	}
 }

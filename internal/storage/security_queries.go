@@ -668,3 +668,131 @@ func maxInt64(a, b int64) int64 {
 	}
 	return b
 }
+
+// ==================== Admin Audit Logs ====================
+
+func (e *Engine) RecordAdminAudit(username, ip, action, detail, status string) {
+	if status == "" {
+		status = "ok"
+	}
+	_, _ = e.statsDB.Exec(
+		`INSERT INTO admin_audit_logs (ts, username, ip, action, detail, status) VALUES (?,?,?,?,?,?)`,
+		time.Now().Unix(), username, ip, action, detail, status,
+	)
+	// Keep latest 1000 audit logs bounded
+	_, _ = e.statsDB.Exec(`DELETE FROM admin_audit_logs WHERE id NOT IN (SELECT id FROM admin_audit_logs ORDER BY id DESC LIMIT 1000)`)
+}
+
+func (e *Engine) ListAdminAuditLogs(limit int) []model.AdminAuditEntry {
+	if limit <= 0 || limit > 300 {
+		limit = 80
+	}
+	rows, err := e.statsDB.Query(`SELECT id, ts, username, ip, action, detail, status FROM admin_audit_logs ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return []model.AdminAuditEntry{}
+	}
+	defer rows.Close()
+
+	var out []model.AdminAuditEntry
+	for rows.Next() {
+		var it model.AdminAuditEntry
+		if rows.Scan(&it.ID, &it.Timestamp, &it.Username, &it.IP, &it.Action, &it.Detail, &it.Status) == nil {
+			out = append(out, it)
+		}
+	}
+	if out == nil {
+		out = []model.AdminAuditEntry{}
+	}
+	return out
+}
+
+// ==================== Tiered SSH Recidive Ban Strikes ====================
+
+// NextSSHBanStrike increments an attacker's 24h SSH strike counter and returns progressive ban duration:
+// Strike 1 -> 15 minutes (900s), Strike 2 -> 2 hours (7200s), Strike 3+ -> 24 hours (86400s).
+func (e *Engine) NextSSHBanStrike(ip string) (int, int64) {
+	now := time.Now().Unix()
+	var strikes int
+	var lastTS int64
+	_ = e.statsDB.QueryRow(`SELECT strikes, last_ts FROM ssh_offense_history WHERE ip = ?`, ip).Scan(&strikes, &lastTS)
+
+	if now-lastTS > 86400 {
+		strikes = 0
+	}
+	strikes++
+	_, _ = e.statsDB.Exec(
+		`INSERT INTO ssh_offense_history (ip, strikes, last_ts) VALUES (?,?,?) ON CONFLICT(ip) DO UPDATE SET strikes=excluded.strikes, last_ts=excluded.last_ts`,
+		ip, strikes, now,
+	)
+
+	switch strikes {
+	case 1:
+		return strikes, 15 * 60
+	case 2:
+		return strikes, 2 * 3600
+	default:
+		return strikes, 24 * 3600
+	}
+}
+
+// ==================== WebShell Findings Persistence ====================
+
+func (e *Engine) SaveWebshellFinding(f model.WebshellFinding) error {
+	if f.ID == "" {
+		h := sha1.Sum([]byte(f.FilePath))
+		f.ID = "ws_" + hex.EncodeToString(h[:6])
+	}
+	if f.DetectedAt == 0 {
+		f.DetectedAt = time.Now().Unix()
+	}
+	_, err := e.statsDB.Exec(`
+		INSERT INTO webshell_findings (id, file_path, rule_name, severity, snippet, mod_time, size_bytes, detected_at)
+		VALUES (?,?,?,?,?,?,?,?)
+		ON CONFLICT(file_path) DO UPDATE SET
+			rule_name=excluded.rule_name, severity=excluded.severity, snippet=excluded.snippet,
+			mod_time=excluded.mod_time, size_bytes=excluded.size_bytes, detected_at=excluded.detected_at`,
+		f.ID, f.FilePath, f.RuleName, f.Severity, f.Snippet, f.ModTime, f.SizeBytes, f.DetectedAt,
+	)
+	return err
+}
+
+func (e *Engine) ReplaceWebshellFindings(list []model.WebshellFinding) {
+	tx, err := e.statsDB.Begin()
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	_, _ = tx.Exec(`DELETE FROM webshell_findings`)
+	for _, f := range list {
+		if f.ID == "" {
+			h := sha1.Sum([]byte(f.FilePath))
+			f.ID = "ws_" + hex.EncodeToString(h[:6])
+		}
+		_, _ = tx.Exec(`
+			INSERT INTO webshell_findings (id, file_path, rule_name, severity, snippet, mod_time, size_bytes, detected_at)
+			VALUES (?,?,?,?,?,?,?,?)`,
+			f.ID, f.FilePath, f.RuleName, f.Severity, f.Snippet, f.ModTime, f.SizeBytes, f.DetectedAt,
+		)
+	}
+	_ = tx.Commit()
+}
+
+func (e *Engine) ListWebshellFindings() []model.WebshellFinding {
+	rows, err := e.statsDB.Query(`SELECT id, file_path, rule_name, severity, snippet, mod_time, size_bytes, detected_at FROM webshell_findings ORDER BY detected_at DESC LIMIT 200`)
+	if err != nil {
+		return []model.WebshellFinding{}
+	}
+	defer rows.Close()
+
+	var out []model.WebshellFinding
+	for rows.Next() {
+		var f model.WebshellFinding
+		if rows.Scan(&f.ID, &f.FilePath, &f.RuleName, &f.Severity, &f.Snippet, &f.ModTime, &f.SizeBytes, &f.DetectedAt) == nil {
+			out = append(out, f)
+		}
+	}
+	if out == nil {
+		out = []model.WebshellFinding{}
+	}
+	return out
+}

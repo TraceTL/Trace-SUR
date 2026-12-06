@@ -16,6 +16,7 @@ import {
   Code2,
   LogOut,
   Menu,
+  X,
   CheckCircle2,
   AlertCircle,
   Radar,
@@ -67,12 +68,13 @@ export const App: React.FC = () => {
   const [initialized, setInitialized] = useState(true);
   const [authed, setAuthed] = useState(false);
   const [username, setUsername] = useState('admin');
-  const [panelVersion, setPanelVersion] = useState('2.1.0');
+  const [panelVersion, setPanelVersion] = useState('2.3.0');
   const [baotaInfo, setBaotaInfo] = useState<any>(null);
   const [autoRefreshSec, setAutoRefreshSec] = useState(10);
 
   const [nav, setNav] = useState<NavKey>('overview');
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [sites, setSites] = useState<any[]>([]);
   const [siteId, setSiteId] = useState<string>('all');
   const [timeRange, setTimeRange] = useState<TimeRangeState>({ preset: 'today' });
@@ -220,9 +222,16 @@ export const App: React.FC = () => {
         <div className="flex items-center gap-3 min-w-0">
           <motion.button
             whileTap={{ scale: 0.9 }}
-            onClick={() => setSidebarOpen((o) => !o)}
+            onClick={() => {
+              if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                setMobileDrawerOpen((o) => !o);
+              } else {
+                setSidebarOpen((o) => !o);
+              }
+            }}
             className="p-2 rounded-full hover:bg-gsurface text-gmuted transition shrink-0"
             title="展开/收起导航"
+            aria-label="展开或收起导航菜单"
           >
             <Menu className="w-5 h-5" />
           </motion.button>
@@ -343,6 +352,116 @@ export const App: React.FC = () => {
           </motion.button>
         </div>
       </header>
+
+      {/* Mobile Slide-Over Navigation Drawer (< 768px) */}
+      <AnimatePresence>
+        {mobileDrawerOpen && (
+          <div className="md:hidden fixed inset-0 z-50 flex">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.2 }}
+              onClick={() => setMobileDrawerOpen(false)}
+              className="fixed inset-0 bg-black/45 backdrop-blur-[2px]"
+            />
+            <motion.aside
+              initial={{ x: -280 }}
+              animate={{ x: 0 }}
+              exit={{ x: -280 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 36 }}
+              className="relative z-10 w-[276px] max-w-[82vw] bg-white h-full shadow-2xl flex flex-col justify-between overflow-y-auto"
+            >
+              <div>
+                <div className="h-16 px-4 border-b border-gdivider flex items-center justify-between sticky top-0 bg-white z-10">
+                  <TLLogo compact />
+                  <button
+                    type="button"
+                    onClick={() => setMobileDrawerOpen(false)}
+                    className="p-2 rounded-full hover:bg-gsurface text-gmuted"
+                    aria-label="关闭导航抽屉"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                {/* Quick Time Preset Selector on Mobile */}
+                <div className="px-4 py-3 border-b border-gdivider bg-gsurface/50">
+                  <div className="text-[11px] font-semibold text-gmuted mb-2">统计时间范围</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {presets
+                      .filter((p) => p.key !== 'custom')
+                      .map((p) => (
+                        <button
+                          key={p.key}
+                          type="button"
+                          onClick={() => {
+                            setTimeRange({ preset: p.key });
+                            setMobileDrawerOpen(false);
+                          }}
+                          className={`px-2.5 py-1 rounded-full text-xs font-medium transition ${
+                            timeRange.preset === p.key
+                              ? 'bg-gblue text-white'
+                              : 'bg-white border border-gdivider text-gmuted'
+                          }`}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                  </div>
+                </div>
+
+                <nav className="py-4 pr-3 space-y-4">
+                  {['实时报表', '安全态势', '流量画像', '日志与运维'].map((grp) => (
+                    <div key={grp}>
+                      <div className="px-5 mb-1.5 text-[11px] font-semibold tracking-wider text-gmuted uppercase">
+                        {grp}
+                      </div>
+                      <div className="space-y-0.5">
+                        {navItems
+                          .filter((i) => i.group === grp)
+                          .map((item) => {
+                            const active = nav === item.key;
+                            return (
+                              <button
+                                key={item.key}
+                                type="button"
+                                onClick={() => {
+                                  setNav(item.key);
+                                  setMobileDrawerOpen(false);
+                                }}
+                                className={`w-full flex items-center justify-between pl-5 pr-3 py-2.5 rounded-r-full text-[13px] transition-colors ${
+                                  active
+                                    ? 'bg-gblue-tint text-gblue font-semibold'
+                                    : 'text-gmuted hover:bg-gsurface hover:text-gtext font-medium'
+                                }`}
+                              >
+                                <span className="flex items-center gap-3">
+                                  {item.icon}
+                                  <span>{item.label}</span>
+                                </span>
+                                {item.badge && (
+                                  <span className="px-1.5 py-0.5 rounded-full bg-gred-tint text-gred text-[9px] font-bold">
+                                    {item.badge}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  ))}
+                </nav>
+              </div>
+
+              <div className="px-5 py-4 border-t border-gdivider text-[11px] text-gmuted space-y-1 bg-gsurface/50">
+                <div className="font-semibold text-gtext">Trace Engine v{panelVersion}</div>
+                <div>当前管理员: {username}</div>
+              </div>
+            </motion.aside>
+          </div>
+        )}
+      </AnimatePresence>
 
       {/* Main Workspace */}
       <div className="flex-1 flex">

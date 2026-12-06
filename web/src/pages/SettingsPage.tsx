@@ -16,8 +16,11 @@ import {
   Layers,
   AlertTriangle,
   CheckCircle2,
+  Smartphone,
+  History,
+  KeyRound,
 } from 'lucide-react';
-import { apiFetch, formatBytes } from '../api';
+import { apiFetch, formatBytes, formatUnixTime } from '../api';
 import { SlidingTabs } from '../components/MotionPrimitives';
 import { ConfirmDiffModal, DiffItem } from '../components/Modals';
 import { CustomRulesPanel, WhitelistPanel } from '../components/DefenseRulesAndWhitelist';
@@ -71,6 +74,14 @@ export const SettingsPage: React.FC<{
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
 
+  const [totpSetup, setTotpSetup] = useState<{ secret: string; qr_data_url: string } | null>(null);
+  const [totpCode, setTotpCode] = useState('');
+  const [disable2FAPw, setDisable2FAPw] = useState('');
+  const [disable2FACode, setDisable2FACode] = useState('');
+  const [totpBusy, setTotpBusy] = useState(false);
+  const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [emergencyPerIP, setEmergencyPerIP] = useState(40);
+
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
 
   const loadAll = () => {
@@ -101,6 +112,10 @@ export const SettingsPage: React.FC<{
 
     apiFetch('/api/v1/baota/status')
       .then(setBaotaStatus)
+      .catch(() => {});
+
+    apiFetch<{ items: any[] }>('/api/v1/security/audit-logs?limit=50')
+      .then((res) => setAuditLogs(res.items || []))
       .catch(() => {});
   };
 
@@ -444,6 +459,102 @@ export const SettingsPage: React.FC<{
         }
       },
     });
+  };
+
+  const handleToggleBaotaEmergencyLimit = (enable: boolean) => {
+    const confPath = baotaStatus?.env?.emergency_limit_conf_path || '/www/server/panel/vhost/nginx/00_trace_emergency_limit.conf';
+    setPendingConfirm({
+      title: enable ? '确认启用宝塔 Nginx 独立并发连接护盾？' : '确认移除宝塔 Nginx 并发连接护盾？',
+      diffs: [
+        {
+          label: 'Nginx 独立并发限流文件',
+          before: enable ? '未启用' : confPath,
+          after: enable ? `写入 ${confPath} (单IP并发上限 ${emergencyPerIP})` : '安全移除并平滑重载 Nginx',
+        },
+      ],
+      impacts: enable
+        ? [
+            '仅创建独立的 00_trace_emergency_limit.conf 文件，绝不修改任何业务站点配置。',
+            `单 IP 同时并发连接上限设为 ${emergencyPerIP}，对正常浏览器访问无感知，可有效防止慢连接/CC 压垮 Nginx Worker 与 PHP-FPM。`,
+            '写入后自动执行 nginx -t 语法预检；若预检失败立即自动删除回滚，保障站点 100% 稳定。',
+          ]
+        : [
+            `将删除独立文件 ${confPath} 并执行 nginx -t && nginx -s reload 平滑恢复。`,
+          ],
+      confirmText: enable ? '确认写入并预检重载' : '确认移除护盾',
+      danger: !enable,
+      execute: async () => {
+        setSaving(true);
+        try {
+          await apiFetch('/api/v1/baota/emergency-limit', {
+            method: 'POST',
+            body: JSON.stringify({ enable, per_ip_conn: emergencyPerIP }),
+          });
+          notify(enable ? '宝塔 Nginx 独立并发连接护盾已激活并完成平滑重载' : '已安全移除宝塔 Nginx 并发连接护盾');
+          setPendingConfirm(null);
+          loadAll();
+        } catch (err: any) {
+          notify(err.message, true);
+        } finally {
+          setSaving(false);
+        }
+      },
+    });
+  };
+
+  const handleStart2FASetup = async () => {
+    setTotpBusy(true);
+    try {
+      const res = await apiFetch<{ secret: string; qr_data_url: string }>('/api/v1/auth/2fa/setup', {
+        method: 'POST',
+        body: '{}',
+      });
+      setTotpSetup(res);
+      setTotpCode('');
+    } catch (e: any) {
+      notify(e.message, true);
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleEnable2FA = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!totpSetup) return;
+    setTotpBusy(true);
+    try {
+      await apiFetch('/api/v1/auth/2fa/enable', {
+        method: 'POST',
+        body: JSON.stringify({ secret: totpSetup.secret, code: totpCode.trim() }),
+      });
+      notify('手机动态口令 (2FA TOTP) 已成功绑定并开启');
+      setTotpSetup(null);
+      setTotpCode('');
+      loadAll();
+    } catch (err: any) {
+      notify(err.message, true);
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleDisable2FA = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTotpBusy(true);
+    try {
+      await apiFetch('/api/v1/auth/2fa/disable', {
+        method: 'POST',
+        body: JSON.stringify({ password: disable2FAPw, code: disable2FACode.trim() }),
+      });
+      notify('已关闭 2FA 双因素认证');
+      setDisable2FAPw('');
+      setDisable2FACode('');
+      loadAll();
+    } catch (err: any) {
+      notify(err.message, true);
+    } finally {
+      setTotpBusy(false);
+    }
   };
 
   const handlePasswordChange = (e: React.FormEvent) => {
@@ -1390,7 +1501,7 @@ export const SettingsPage: React.FC<{
       {/* TAB 3: Baota Compatibility & CDN Real-IP Accuracy (#4, #7) */}
       {tab === 'baota_cdn' && (
         <div className="space-y-5 text-xs">
-          {btEnv.direct_cdn_hits > 0 && !btEnv.cdn_realip_active && (
+          {settings.trusted_cdn && btEnv.direct_cdn_hits >= 20 && !btEnv.cdn_realip_active && (
             <div className="p-4 rounded-2xl bg-gyellow-tint/70 border border-gyellow/40 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-start gap-2.5">
                 <AlertTriangle className="w-5 h-5 text-[#B06000] shrink-0 mt-0.5" />
@@ -1547,6 +1658,71 @@ export const SettingsPage: React.FC<{
               </pre>
             </div>
           )}
+
+          {/* Baota Nginx Standalone Emergency Connection Limit Shield (v2.3.0) */}
+          <div className="g-card p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gdivider pb-3">
+              <div>
+                <h3 className="text-sm font-semibold text-gtext">
+                  宝塔 Nginx 独立并发连接护盾 (<code className="font-mono">00_trace_emergency_limit.conf</code>)
+                </h3>
+                <p className="text-gmuted mt-0.5">
+                  极端 CC 洪泛/慢连接攻击下在 Nginx 入口层限制单 IP 并发连接数，保护 PHP-FPM/后端不崩溃；写入独立文件绝不碰站点配置，内置 <code className="font-mono">nginx -t</code> 预检失败秒级回滚
+                </p>
+              </div>
+              <span
+                className={`px-3 py-1 rounded-full font-semibold ${
+                  btEnv.emergency_limit_active ? 'bg-ggreen-tint text-ggreen' : 'bg-gsurface text-gmuted'
+                }`}
+              >
+                {btEnv.emergency_limit_active ? '✓ 并发护盾已激活' : '未启用'}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="text-gmuted">单 IP 最大并发连接数上限:</span>
+                <input
+                  type="number"
+                  min={15}
+                  max={200}
+                  value={emergencyPerIP}
+                  onChange={(e) => setEmergencyPerIP(Number(e.target.value))}
+                  className="g-input !w-24 font-mono !py-1.5 text-center"
+                />
+                <span className="text-gmuted">（推荐 40，正常浏览器约 6~12 并发，零误伤）</span>
+              </div>
+
+              {btEnv.detected ? (
+                btEnv.emergency_limit_active ? (
+                  <button
+                    type="button"
+                    onClick={() => handleToggleBaotaEmergencyLimit(false)}
+                    className="g-btn-secondary !border-gred/40 !text-gred"
+                  >
+                    移除宝塔 Nginx 并发护盾
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleToggleBaotaEmergencyLimit(true)}
+                    className="g-btn-primary"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    一键启用宝塔并发连接护盾 (nginx -t 安全预检)
+                  </button>
+                )
+              ) : (
+                <span className="text-gmuted">非宝塔环境可参考下方独立配置片段</span>
+              )}
+            </div>
+
+            {baotaStatus?.emergency_limit_snippet && (
+              <pre className="bg-[#202124] text-[#E8EAED] rounded-xl p-4 font-mono text-[11px] overflow-x-auto max-h-44">
+                {baotaStatus.emergency_limit_snippet}
+              </pre>
+            )}
+          </div>
         </div>
       )}
 
@@ -2018,7 +2194,7 @@ export const SettingsPage: React.FC<{
                       GitHub 仓库一键在线平滑更新 ({upd.repo || 'TraceTL/Trace-SUR'})
                     </h3>
                   </div>
-                  <span className="text-[11px] font-mono text-gmuted">当前 v{sysInfo?.version || '2.1.0'}</span>
+                  <span className="text-[11px] font-mono text-gmuted">当前 v{sysInfo?.version || '2.3.0'}</span>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>
@@ -2080,8 +2256,165 @@ export const SettingsPage: React.FC<{
             </div>
           </div>
 
+          {/* 2FA TOTP Two-Factor Authentication Card (v2.3.0) */}
+          <div className="g-card p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gdivider pb-3">
+              <div className="flex items-center gap-2">
+                <Smartphone className="w-4 h-4 text-gblue" />
+                <div>
+                  <h3 className="text-sm font-semibold text-gtext">手机动态口令 (2FA TOTP) 双因素认证</h3>
+                  <p className="text-gmuted mt-0.5">
+                    支持 Google Authenticator / Microsoft Authenticator / 1Password；本地离线生成二维码，手机遗失可在 SSH 执行 <code className="font-mono bg-gsurface px-1 rounded">trace 2fa-off</code> 紧急关闭
+                  </p>
+                </div>
+              </div>
+              <span
+                className={`px-3 py-1 rounded-full font-semibold ${
+                  settings.totp_enabled ? 'bg-ggreen-tint text-ggreen' : 'bg-gsurface text-gmuted'
+                }`}
+              >
+                {settings.totp_enabled ? '✓ 已开启 2FA 保护' : '未开启（可选加固）'}
+              </span>
+            </div>
+
+            {!settings.totp_enabled ? (
+              !totpSetup ? (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-gmuted">开启后，登录管理面板需同时验证管理员密码与手机每 30 秒刷新的 6 位动态口令。</span>
+                  <button type="button" onClick={handleStart2FASetup} disabled={totpBusy} className="g-btn-primary">
+                    <KeyRound className="w-4 h-4" />
+                    {totpBusy ? '正在生成密钥...' : '生成 2FA 绑定二维码'}
+                  </button>
+                </div>
+              ) : (
+                <form onSubmit={handleEnable2FA} className="flex flex-col md:flex-row items-start md:items-center gap-6 bg-gsurface p-4 rounded-xl border border-gdivider">
+                  <img
+                    src={totpSetup.qr_data_url}
+                    alt="2FA QR Code"
+                    className="w-40 h-40 rounded-xl border border-gborder bg-white p-1.5 shrink-0"
+                  />
+                  <div className="space-y-3 flex-1 w-full">
+                    <div className="font-semibold text-gtext">步骤 1：使用手机验证器 App 扫描左侧二维码，或手动输入密钥</div>
+                    <div className="font-mono bg-white border border-gborder rounded-lg px-3 py-2 text-gblue select-all break-all">
+                      {totpSetup.secret}
+                    </div>
+                    <div className="font-semibold text-gtext">步骤 2：输入 App 中显示的 6 位动态口令完成校验</div>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={totpCode}
+                        onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, ''))}
+                        placeholder="输入 6 位数字"
+                        className="g-input !w-40 font-mono text-center tracking-widest bg-white"
+                        required
+                      />
+                      <button type="submit" disabled={totpBusy} className="g-btn-primary">
+                        {totpBusy ? '校验中...' : '验证并正式开启 2FA'}
+                      </button>
+                      <button type="button" onClick={() => setTotpSetup(null)} className="g-btn-secondary">
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )
+            ) : (
+              <form onSubmit={handleDisable2FA} className="flex flex-wrap items-end gap-3 bg-gsurface p-4 rounded-xl border border-gdivider">
+                <div>
+                  <label className="block text-gmuted mb-1">当前管理员密码</label>
+                  <input
+                    type="password"
+                    value={disable2FAPw}
+                    onChange={(e) => setDisable2FAPw(e.target.value)}
+                    className="g-input !w-48 bg-white"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-gmuted mb-1">当前 6 位动态口令</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={disable2FACode}
+                    onChange={(e) => setDisable2FACode(e.target.value.replace(/\D/g, ''))}
+                    placeholder="000000"
+                    className="g-input !w-36 font-mono text-center bg-white"
+                    required
+                  />
+                </div>
+                <button type="submit" disabled={totpBusy} className="g-btn-secondary !border-gred/40 !text-gred">
+                  {totpBusy ? '处理中...' : '关闭 2FA 双因素认证'}
+                </button>
+              </form>
+            )}
+          </div>
+
           {/* Interactive Whitelist Management Center (#10) */}
           <WhitelistPanel notify={notify} />
+
+          {/* Admin Login & Operation Audit Log Table (v2.3.0) */}
+          <div className="g-card overflow-hidden">
+            <div className="p-5 border-b border-gdivider flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <History className="w-4 h-4 text-gblue" />
+                <div>
+                  <h3 className="text-sm font-semibold text-gtext">管理员登录与敏感操作审计日志</h3>
+                  <p className="text-gmuted mt-0.5">自动留痕记录每次面板登录（含失败尝试）、密码修改、2FA 变更、战时模式及宝塔配置修改</p>
+                </div>
+              </div>
+              <button type="button" onClick={loadAll} className="g-btn-secondary !py-1 !px-3 !text-xs">
+                <RefreshCw className="w-3.5 h-3.5 text-gblue" />
+                刷新日志
+              </button>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs tabular-nums">
+                <thead className="bg-gsurface border-b border-gdivider text-gmuted">
+                  <tr>
+                    <th className="py-2.5 px-4">操作时间</th>
+                    <th className="py-2.5 px-3">管理员</th>
+                    <th className="py-2.5 px-3">来源 IP</th>
+                    <th className="py-2.5 px-3">动作类型</th>
+                    <th className="py-2.5 px-3">变更详情</th>
+                    <th className="py-2.5 px-4 text-right">结果</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gdivider">
+                  {auditLogs.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-gmuted">
+                        暂无管理员操作审计记录
+                      </td>
+                    </tr>
+                  ) : (
+                    auditLogs.map((al) => (
+                      <tr key={al.id} className="hover:bg-gsurface/50">
+                        <td className="py-2.5 px-4 text-gmuted whitespace-nowrap">{formatUnixTime(al.timestamp)}</td>
+                        <td className="py-2.5 px-3 font-medium text-gtext">{al.username || '-'}</td>
+                        <td className="py-2.5 px-3 font-mono text-gtext">{al.ip || '-'}</td>
+                        <td className="py-2.5 px-3 font-mono text-gblue">{al.action}</td>
+                        <td className="py-2.5 px-3 text-gtext max-w-md truncate" title={al.detail}>
+                          {al.detail}
+                        </td>
+                        <td className="py-2.5 px-4 text-right">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                              al.status === 'failed' ? 'bg-gred-tint text-gred' : 'bg-ggreen-tint text-ggreen'
+                            }`}
+                          >
+                            {al.status === 'failed' ? '失败' : '成功'}
+                          </span>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
 
           <div className="g-card p-6 space-y-3">
             <div className="flex items-center gap-2">

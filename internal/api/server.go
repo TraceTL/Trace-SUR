@@ -2,8 +2,10 @@ package api
 
 import (
 	"crypto/sha1"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -14,6 +16,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/pquerna/otp/totp"
+	qrcode "github.com/skip2/go-qrcode"
 
 	"trace-panel/assets"
 	"trace-panel/internal/baota"
@@ -28,7 +33,7 @@ import (
 	"trace-panel/internal/updater"
 )
 
-const PanelVersion = "2.2.1"
+const PanelVersion = "2.3.0"
 
 type Server struct {
 	store     *storage.Engine
@@ -196,6 +201,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	mux.HandleFunc("POST /api/v1/auth/password", s.authRequired(s.handleChangePassword))
+	mux.HandleFunc("POST /api/v1/auth/2fa/setup", s.authRequired(s.handle2FASetup))
+	mux.HandleFunc("POST /api/v1/auth/2fa/enable", s.authRequired(s.handle2FAEnable))
+	mux.HandleFunc("POST /api/v1/auth/2fa/disable", s.authRequired(s.handle2FADisable))
 
 	// Remote Multi-Node Agent Ingest endpoint
 	mux.HandleFunc("POST /api/v1/agent/ingest", s.handleAgentIngest)
@@ -233,8 +241,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/security/ssl/scan", s.authRequired(s.handleRunSSLScan))
 	mux.HandleFunc("GET /api/v1/security/uptime", s.authRequired(s.handleGetUptimeStatus))
 	mux.HandleFunc("POST /api/v1/security/uptime/scan", s.authRequired(s.handleRunUptimeScan))
+	mux.HandleFunc("GET /api/v1/security/cloud-rules", s.authRequired(s.handleGetCloudRules))
+	mux.HandleFunc("POST /api/v1/security/cloud-rules/sync", s.authRequired(s.handleSyncCloudRules))
+	mux.HandleFunc("POST /api/v1/security/emergency", s.authRequired(s.handleEmergencyToggle))
+	mux.HandleFunc("POST /api/v1/security/ssh-policy", s.authRequired(s.handleSSHPolicyUpdate))
+	mux.HandleFunc("GET /api/v1/security/webshells", s.authRequired(s.handleListWebshells))
+	mux.HandleFunc("POST /api/v1/security/webshells/scan", s.authRequired(s.handleRunWebshellScan))
+	mux.HandleFunc("GET /api/v1/security/audit-logs", s.authRequired(s.handleListAuditLogs))
 	mux.HandleFunc("GET /api/v1/baota/status", s.authRequired(s.handleBaotaStatus))
 	mux.HandleFunc("POST /api/v1/baota/cdn-realip", s.authRequired(s.handleBaotaCDNRealIP))
+	mux.HandleFunc("POST /api/v1/baota/emergency-limit", s.authRequired(s.handleBaotaEmergencyLimit))
 
 	// Firewall IP Blocker
 	mux.HandleFunc("GET /api/v1/firewall/blocks", s.authRequired(s.handleListBlocks))
@@ -419,6 +435,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
+		TOTPCode string `json:"totp_code"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "无效的请求格式")
@@ -429,8 +446,25 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	pwOK, needsUpgrade := storage.VerifyPassword(req.Password, settings.PasswordHash)
 	if strings.TrimSpace(req.Username) != settings.AdminUser || !pwOK {
 		s.limiter.recordFail(clientIP)
+		s.audit(r, "login_failed", req.Username, "管理员账号或密码校验失败", false)
 		writeError(w, http.StatusUnauthorized, "账号或密码错误")
 		return
+	}
+	if settings.TOTPEnabled && settings.TOTPSecret != "" {
+		code := strings.TrimSpace(req.TOTPCode)
+		if code == "" {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"require_2fa": true,
+				"username":    settings.AdminUser,
+			})
+			return
+		}
+		if !totp.Validate(code, settings.TOTPSecret) {
+			s.limiter.recordFail(clientIP)
+			s.audit(r, "login_2fa_failed", settings.AdminUser, "2FA 动态口令验证码错误", false)
+			writeError(w, http.StatusUnauthorized, "动态口令 (2FA) 验证码错误或已过期")
+			return
+		}
 	}
 	if needsUpgrade {
 		settings.PasswordHash = storage.HashPassword(req.Password)
@@ -441,6 +475,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.limiter.reset(clientIP)
+	s.audit(r, "login_success", settings.AdminUser, "管理员成功登录安全面板", true)
 	token := signJWT(settings.AdminUser, settings.JWTSecret, 7*24*time.Hour)
 	http.SetCookie(w, &http.Cookie{
 		Name:     "trace_token",
@@ -498,7 +533,114 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.audit(r, "password_changed", settings.AdminUser, "管理员修改了面板账号密码并轮换会话密钥", true)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) audit(r *http.Request, action, target, detail string, ok bool) {
+	user, _ := s.currentAuthUser(r)
+	if user == "" {
+		user = target
+	}
+	ip := ""
+	if r != nil {
+		ip = getRequestClientIP(r)
+	}
+	status := "ok"
+	if !ok {
+		status = "failed"
+	}
+	fullDetail := detail
+	if target != "" && target != user {
+		fullDetail = "[" + target + "] " + detail
+	}
+	s.store.RecordAdminAudit(user, ip, action, fullDetail, status)
+}
+
+func (s *Server) handle2FASetup(w http.ResponseWriter, r *http.Request) {
+	settings := s.store.GetSettings()
+	acct := settings.AdminUser
+	if acct == "" {
+		acct = "admin"
+	}
+	key, err := totp.Generate(totp.GenerateOpts{
+		Issuer:      "Trace Security Panel",
+		AccountName: acct,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "生成 2FA 密钥失败: "+err.Error())
+		return
+	}
+	pngBytes, err := qrcode.Encode(key.URL(), qrcode.Medium, 220)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "生成离线二维码失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"secret":      key.Secret(),
+		"otpauth_url": key.URL(),
+		"qr_data_url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes),
+	})
+}
+
+func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Secret string `json:"secret"`
+		Code   string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数格式错误")
+		return
+	}
+	secret := strings.TrimSpace(req.Secret)
+	code := strings.TrimSpace(req.Code)
+	if secret == "" || code == "" {
+		writeError(w, http.StatusBadRequest, "请先生成密钥并输入手机验证器显示的 6 位动态口令")
+		return
+	}
+	if !totp.Validate(code, secret) {
+		writeError(w, http.StatusBadRequest, "动态口令校验失败，请确认服务器与手机时间同步后重试")
+		return
+	}
+	settings := s.store.GetSettings()
+	settings.TOTPEnabled = true
+	settings.TOTPSecret = secret
+	if err := s.store.SaveSettings(settings); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "2fa_enabled", settings.AdminUser, "已开启管理员 TOTP 双因素认证", true)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "totp_enabled": true})
+}
+
+func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Password string `json:"password"`
+		Code     string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数格式错误")
+		return
+	}
+	settings := s.store.GetSettings()
+	if ok, _ := storage.VerifyPassword(req.Password, settings.PasswordHash); !ok {
+		writeError(w, http.StatusUnauthorized, "管理员登录密码不正确")
+		return
+	}
+	if settings.TOTPEnabled && settings.TOTPSecret != "" {
+		if !totp.Validate(strings.TrimSpace(req.Code), settings.TOTPSecret) {
+			writeError(w, http.StatusUnauthorized, "当前动态口令不正确（如遗失手机请在 SSH 执行 trace 2fa-off 紧急解绑）")
+			return
+		}
+	}
+	settings.TOTPEnabled = false
+	settings.TOTPSecret = ""
+	if err := s.store.SaveSettings(settings); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "2fa_disabled", settings.AdminUser, "管理员已关闭 TOTP 双因素认证", true)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "totp_enabled": false})
 }
 
 func (s *Server) handleAgentIngest(w http.ResponseWriter, r *http.Request) {
@@ -873,6 +1015,10 @@ func (s *Server) handleSecurityPosture(w http.ResponseWriter, r *http.Request) {
 	if s.sec != nil {
 		posture["network"] = s.sec.GetNetworkTelemetry()
 		posture["host_metrics"] = s.sec.GetHostMetrics()
+		underAttack, uaReason := s.sec.IsUnderAttackMode()
+		posture["under_attack_mode"] = underAttack
+		posture["under_attack_reason"] = uaReason
+		posture["cloud_rules"] = s.sec.GetCloudRulesStatus()
 	}
 	qps, bps := s.store.GetRealtimeRate(siteID)
 	posture["realtime_qps"] = qps
@@ -1028,9 +1174,164 @@ func (s *Server) handleBaotaStatus(w http.ResponseWriter, _ *http.Request) {
 	}
 	env := baota.DetectEnv(settings.BaotaCompatMode, directCDN)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"env":     env,
-		"snippet": baota.BuildCDNRealIPSnippet(settings.CustomCDNBlocks),
+		"env":                     env,
+		"snippet":                 baota.BuildCDNRealIPSnippet(settings.CustomCDNBlocks),
+		"emergency_limit_snippet": baota.BuildEmergencyLimitSnippet(40),
 	})
+}
+
+func (s *Server) handleBaotaEmergencyLimit(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enable    bool `json:"enable"`
+		PerIPConn int  `json:"per_ip_conn"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数格式错误")
+		return
+	}
+	if err := baota.ApplyBaotaEmergencyLimit(req.Enable, req.PerIPConn); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.audit(r, "baota_emergency_limit", baota.TraceEmergencyLimitConf, fmt.Sprintf("宝塔并发连接护盾: enable=%v per_ip=%d", req.Enable, req.PerIPConn), true)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": req.Enable})
+}
+
+func (s *Server) handleGetCloudRules(w http.ResponseWriter, _ *http.Request) {
+	if s.sec == nil {
+		writeJSON(w, http.StatusOK, model.CloudRulesStatus{})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.sec.GetCloudRulesStatus())
+}
+
+func (s *Server) handleSyncCloudRules(w http.ResponseWriter, r *http.Request) {
+	if s.sec == nil {
+		writeError(w, http.StatusInternalServerError, "安全引擎未就绪")
+		return
+	}
+	st, err := s.sec.SyncCloudRulesNow()
+	if err != nil {
+		s.audit(r, "cloud_rules_sync", "cloud_cve_rules", "同步失败已回退本地基线: "+err.Error(), false)
+		writeJSON(w, http.StatusOK, map[string]any{"status": st, "warning": err.Error()})
+		return
+	}
+	s.audit(r, "cloud_rules_sync", st.Version, fmt.Sprintf("热同步 %d 组 CVE 漏洞规则与 %d 条 OWASP 扫描器特征", st.RuleCount, st.ScannerCount), true)
+	writeJSON(w, http.StatusOK, map[string]any{"status": st})
+}
+
+func (s *Server) handleEmergencyToggle(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		EmergencyMode         *string `json:"emergency_mode"`
+		EmergencyPauseAllBans *bool   `json:"emergency_pause_all_bans"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数格式错误")
+		return
+	}
+	cur := s.store.GetSettings()
+	if req.EmergencyMode != nil {
+		mode := strings.TrimSpace(*req.EmergencyMode)
+		if mode != "auto" && mode != "forced_on" && mode != "forced_off" {
+			mode = "auto"
+		}
+		cur.Security.EmergencyMode = mode
+	}
+	if req.EmergencyPauseAllBans != nil {
+		cur.Security.EmergencyPauseAllBans = *req.EmergencyPauseAllBans
+	}
+	if err := s.store.SaveSettings(cur); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "emergency_mode_change", cur.Security.EmergencyMode,
+		fmt.Sprintf("战时模式=%s, 紧急暂停全部自动封禁=%v", cur.Security.EmergencyMode, cur.Security.EmergencyPauseAllBans), true)
+	underAttack, reason := false, ""
+	if s.sec != nil {
+		underAttack, reason = s.sec.IsUnderAttackMode()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                       true,
+		"emergency_mode":           cur.Security.EmergencyMode,
+		"emergency_pause_all_bans": cur.Security.EmergencyPauseAllBans,
+		"under_attack_mode":        underAttack,
+		"under_attack_reason":      reason,
+	})
+}
+
+func (s *Server) handleSSHPolicyUpdate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		EnableSSHGuard *bool `json:"enable_ssh_guard"`
+		SSHAutoBan     *bool `json:"ssh_auto_ban"`
+		SSHTieredBan   *bool `json:"ssh_tiered_ban"`
+		SSHMaxFails    *int  `json:"ssh_max_fails"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数格式错误")
+		return
+	}
+	cur := s.store.GetSettings()
+	if req.EnableSSHGuard != nil {
+		cur.Security.EnableSSHGuard = *req.EnableSSHGuard
+	}
+	if req.SSHAutoBan != nil {
+		cur.Security.SSHAutoBan = *req.SSHAutoBan
+		cur.Security.EnableSSHPortBlock = *req.SSHAutoBan
+	}
+	if req.SSHTieredBan != nil {
+		cur.Security.SSHTieredBan = *req.SSHTieredBan
+	}
+	if req.SSHMaxFails != nil && *req.SSHMaxFails >= 2 && *req.SSHMaxFails <= 50 {
+		cur.Security.SSHMaxFails = *req.SSHMaxFails
+	}
+	if err := s.store.SaveSettings(cur); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "ssh_policy_updated", "sshd",
+		fmt.Sprintf("SSH监听=%v, 自动真封=%v, 阶梯封禁=%v, 失败阈值=%d",
+			cur.Security.EnableSSHGuard, cur.Security.SSHAutoBan, cur.Security.SSHTieredBan, cur.Security.SSHMaxFails), true)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "security": cur.Security})
+}
+
+func (s *Server) handleListWebshells(w http.ResponseWriter, _ *http.Request) {
+	items := s.store.ListWebshellFindings()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":   items,
+		"dirs":    s.store.GetSettings().Security.WebshellDirs,
+		"enabled": s.store.GetSettings().Security.EnableWebshellScan,
+	})
+}
+
+func (s *Server) handleRunWebshellScan(w http.ResponseWriter, r *http.Request) {
+	if s.sec == nil {
+		writeError(w, http.StatusInternalServerError, "安全引擎未就绪")
+		return
+	}
+	var req struct {
+		ExtraDir string `json:"extra_dir"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	var extra []string
+	if strings.TrimSpace(req.ExtraDir) != "" {
+		extra = append(extra, strings.TrimSpace(req.ExtraDir))
+	}
+	findings, scanned, err := s.sec.RunWebshellScan(extra...)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "webshell_scan", "/www/wwwroot", fmt.Sprintf("只读扫描 %d 个脚本文件，发现 %d 个可疑后门", scanned, len(findings)), true)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":         findings,
+		"scanned_files": scanned,
+	})
+}
+
+func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	items := s.store.ListAdminAuditLogs(limit)
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (s *Server) handleBaotaCDNRealIP(w http.ResponseWriter, r *http.Request) {
@@ -1048,6 +1349,7 @@ func (s *Server) handleBaotaCDNRealIP(w http.ResponseWriter, r *http.Request) {
 	}
 	settings.BaotaCDNRealIPEnabled = req.Enable
 	_ = s.store.SaveSettings(settings)
+	s.audit(r, "baota_cdn_realip", baota.TraceCDNRealIPConf, fmt.Sprintf("宝塔 CDN real_ip 透传配置: enable=%v", req.Enable), true)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": req.Enable})
 }
 
@@ -1291,6 +1593,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if s.sec != nil {
 		s.sec.ReloadRulesAndWhitelist()
 	}
+	s.audit(r, "settings_updated", "global_settings", "管理员更新了面板全局运行与防御策略", true)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": cur})
 }
 

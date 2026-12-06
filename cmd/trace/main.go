@@ -77,6 +77,9 @@ func main() {
 		case "cleanup-firewall":
 			cleanupFirewallCLI(defaultDataDir())
 			return
+		case "2fa-off":
+			disable2FACLI(defaultDataDir())
+			return
 		}
 	}
 
@@ -327,9 +330,10 @@ func runInteractiveCLI(dataDir string) {
 		fmt.Println("  (7) 查看面板实时运行日志 (journalctl)")
 		fmt.Println("  (8) 一键检查并在线更新 Trace 到最新版本")
 		fmt.Println("  (9) 一键卸载 Trace 面板")
+		fmt.Println("  (10) 紧急关闭面板 2FA 手机动态口令 (trace 2fa-off)")
 		fmt.Println("  (0) 退出菜单")
 		fmt.Println("========================================================")
-		fmt.Print("请输入功能编号 [0-9]: ")
+		fmt.Print("请输入功能编号 [0-10]: ")
 
 		choice, _ := reader.ReadString('\n')
 		choice = strings.TrimSpace(choice)
@@ -380,6 +384,9 @@ func runInteractiveCLI(dataDir string) {
 				uninstallCLI(dataDir, strings.EqualFold(strings.TrimSpace(delData), "y"))
 				return
 			}
+		case "10":
+			disable2FACLI(dataDir)
+			restartSystemdQuiet()
 		case "0", "q", "exit":
 			return
 		default:
@@ -554,11 +561,29 @@ func cleanupFirewallCLI(dataDir string) {
 	fw.Stop()
 }
 
+func disable2FACLI(dataDir string) {
+	store, err := storage.NewEngine(dataDir)
+	if err != nil {
+		fmt.Printf("错误: %v\n", err)
+		return
+	}
+	defer store.Close()
+	s := store.GetSettings()
+	s.TOTPEnabled = false
+	s.TOTPSecret = ""
+	if err := store.SaveSettings(s); err != nil {
+		fmt.Printf("保存失败: %v\n", err)
+		return
+	}
+	fmt.Println("✅ 面板 2FA 手机动态口令已紧急关闭（现可仅凭账号密码登录，重启服务后立即生效）。")
+}
+
 func uninstallCLI(dataDir string, removeData bool) {
 	fmt.Println("正在停止服务并清理专用防火墙规则链...")
 	cleanupFirewallCLI(dataDir)
-	// Also remove Baota CDN real_ip standalone helper if present
+	// Also remove Baota CDN real_ip & emergency limit standalone helpers if present
 	_ = os.Remove("/www/server/panel/vhost/nginx/00_trace_cdn_realip.conf")
+	_ = os.Remove("/www/server/panel/vhost/nginx/00_trace_emergency_limit.conf")
 	_ = exec.Command("systemctl", "stop", "trace-panel").Run()
 	_ = exec.Command("systemctl", "disable", "trace-panel").Run()
 	_ = os.Remove("/etc/systemd/system/trace-panel.service")

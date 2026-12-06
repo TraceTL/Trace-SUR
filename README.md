@@ -1,6 +1,23 @@
-# Trace 网站监控与安全分析面板 (`v2.2.0` · `TraceTL/Trace-SUR`)
+# Trace 网站监控与安全分析面板 (`v2.3.0` · `TraceTL/Trace-SUR`)
 
-**Trace** 是一款独立、零外部依赖、与 **宝塔面板 (`bt.cn`) 100% 零冲突共生**、面向中高并发生产环境打造的服务器网站日志实时监控、流量分析与主动安全防御面板。采用 **Google Material Design 3 + Framer Motion** 流体界面，内嵌离线 `ip2region` 归属地库、**CrowdSec 双速令牌桶 + OWASP CRS 多层解码防误判引擎**以及全球/中国双视图矢量飞线攻击地图。
+**Trace** 是一款独立、零外部依赖、与 **宝塔面板 (`bt.cn`) 100% 零冲突共生**、面向中高并发生产环境打造的服务器网站日志实时监控、流量分析与主动安全防御面板。采用 **Google Material Design 3 + Framer Motion** 流体界面，内嵌离线 `ip2region` 归属地库、**OWASP `libinjection-go` AST 词法分析 + 云端 CVE 漏洞规则热同步 + 平时/战时自适应防御引擎**以及全球/中国双视图矢量飞线攻击地图。
+
+---
+
+## ✨ v2.3.0 重磅安全与体验升级
+
+### 🔥 新增与修复核心能力
+1. **移动端侧边栏抽屉完全修复**：移动端（`< 768px`）点击左上角菜单按钮可流畅滑出 Material 3 完整分组导航抽屉与快捷时间范围切换，点击外部遮罩或导航项自动收起。
+2. **OWASP `libinjection-go` AST 语义引擎 + 云端 CVE/OWASP 规则热同步**：
+   - 接入成熟开源词法 AST 引擎（`corazawaf/libinjection-go`），语义级识别各种变体 SQL 注入与 XSS，极低误报。
+   - 每 12 小时通过国内可达镜像（`testingcf.jsdelivr.net` / `fastly.jsdelivr.net`）自动热同步 Web CVE 漏洞规则与 OWASP CRS 扫描器特征库，断网自动回退本地内置基线（**绝不订阅第三方 IP 黑名单，杜绝公网共享 IP 误封**）。
+3. **独立 SSH 防爆破自动封禁 + 阶梯惩罚**：在「探活 · SSL 与 SSH 防护」页面新增独立 SSH 防护控制栏，**默认开启且独立于 Web 自动封禁**，内置 `15 分钟 → 2 小时 → 24 小时` 阶梯封禁（绝不永久误锁，已登录面板管理员 IP 永久免死）。
+4. **平时/战时双模式自适应防御 + 紧急熔断主控 + 宝塔 Nginx 并发连接护盾**：
+   - 平时采用宽松低误报策略（且默认关闭无 CDN 环境的 CDN 误告警）；遭遇高 QPS / 宿主机高 CPU / 5xx 激增 / SYN Flood 时自动切入 **⚡ 战时严防模式**（CC 突发收紧 50%、WAF 1 次命中即封、自动启用内核 `tcp_syncookies`），平息 5 分钟后自动回落。
+   - 安全中心顶部提供 **「⚡ 一键战时严防」** 与 **「🛑 紧急暂停全部自动封禁」** 应急熔断开关，并支持宝塔 Nginx 独立并发连接限流护盾（`00_trace_emergency_limit.conf`，自动 `nginx -t` 预检失败回滚）。
+5. **2FA 手机动态口令 (TOTP) + 管理员审计日志 + `/www/wwwroot` WebShell 只读实时监控**：
+   - 可选开启本地离线二维码 2FA 双因素认证（支持 Google/微软验证器，手机遗失可在 SSH 执行 `trace 2fa-off` 秒级恢复），并完整记录管理员登录与敏感操作审计日志。
+   - 基于 `fsnotify` 实时监听 + 每 30 分钟巡检 `/www/wwwroot` PHP/JSP/ASP 一句话木马、冰蝎、哥斯拉、蚁剑后门（**100% 只读告警，绝不擅自删除业务文件**）。
 
 ---
 
@@ -48,5 +65,6 @@ trace info                   # 查看面板访问地址、随机安全入口与�
 trace password <新密码>       # 重置管理员密码
 trace port <新端口号>         # 修改面板监听端口
 trace entrance </路径|off>   # 修改或关闭安全入口路径
+trace 2fa-off                # 手机遗失时紧急关闭面板 2FA 双因素认证
 trace cleanup-firewall       # 一键清空所有 Trace 防火墙规则链（应急恢复）
 ```

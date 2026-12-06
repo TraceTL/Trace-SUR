@@ -16,6 +16,8 @@ type PanelSettings struct {
 	AdminUser             string         `json:"admin_user"`
 	PasswordHash          string         `json:"-"`
 	JWTSecret             string         `json:"-"`
+	TOTPEnabled           bool           `json:"totp_enabled"`
+	TOTPSecret            string         `json:"-"`
 	EnableHTTPS           bool           `json:"enable_https"`
 	AutoSelfSignedTLS     bool           `json:"auto_self_signed_tls"`
 	TLSCertFile           string         `json:"tls_cert_file"`
@@ -52,17 +54,27 @@ type SecurityPolicy struct {
 	AutoMitigate        bool    `json:"auto_mitigate"`         // Auto-ban via kernel firewall on threshold breach
 	AutoBanDurationSec  int64   `json:"auto_ban_duration_sec"` // Default 3600s
 	WAFAutoBanHits      int     `json:"waf_auto_ban_hits"`     // Default 5 high-risk WAF payloads -> auto-ban
-	EnableSSHGuard      bool     `json:"enable_ssh_guard"`      // Monitor /var/log/auth.log, /var/log/secure & journald
-	EnableSSHPortBlock  bool     `json:"enable_ssh_port_block"` // Physically isolated SSH port temporary jail
-	SSHMaxFails         int      `json:"ssh_max_fails"`         // Default 5 failed logins -> auto-ban
-	SSLWarnDays         int      `json:"ssl_warn_days"`         // Default 14 days
-	DefendedRegion      string   `json:"defended_region"`       // Map flyline destination
-	GeoBlockMode        string   `json:"geo_block_mode"`        // "off" | "block_overseas" | "block_list" | "allow_list"
-	GeoCountries        []string `json:"geo_countries"`         // Target countries/provinces
-	GeoAllowSpiders     bool     `json:"geo_allow_spiders"`     // Auto-exempt verified Googlebot/Bingbot from Geo block
-	AutoBlockFakeSpider bool     `json:"auto_block_fake_spider"`
-	EnableUptimeCheck   bool     `json:"enable_uptime_check"`
-	TamperKeywords      []string `json:"tamper_keywords"`
+	EnableSSHGuard        bool     `json:"enable_ssh_guard"`        // Monitor /var/log/auth.log, /var/log/secure & journald
+	EnableSSHPortBlock    bool     `json:"enable_ssh_port_block"`   // Legacy alias (synced with SSHAutoBan)
+	SSHAutoBan            bool     `json:"ssh_auto_ban"`            // Independent SSH brute-force auto-ban (default true)
+	SSHTieredBan          bool     `json:"ssh_tiered_ban"`          // Progressive recidive ban: 15m -> 2h -> 24h (default true)
+	SSHMaxFails           int      `json:"ssh_max_fails"`           // Default 5 failed logins -> auto-ban
+	SSLWarnDays           int      `json:"ssl_warn_days"`           // Default 14 days
+	DefendedRegion        string   `json:"defended_region"`         // Map flyline destination
+	GeoBlockMode          string   `json:"geo_block_mode"`          // "off" | "block_overseas" | "block_list" | "allow_list"
+	GeoCountries          []string `json:"geo_countries"`           // Target countries/provinces
+	GeoAllowSpiders       bool     `json:"geo_allow_spiders"`       // Auto-exempt verified Googlebot/Bingbot from Geo block
+	AutoBlockFakeSpider   bool     `json:"auto_block_fake_spider"`
+	EnableUptimeCheck     bool     `json:"enable_uptime_check"`
+	TamperKeywords        []string `json:"tamper_keywords"`
+	EmergencyMode         string   `json:"emergency_mode"`          // "auto" | "forced_on" | "forced_off"
+	EmergencyPauseAllBans bool     `json:"emergency_pause_all_bans"`
+	UnderAttackQPS        float64  `json:"under_attack_qps"`        // Default 150 req/s
+	UnderAttackCPU        float64  `json:"under_attack_cpu"`        // Default 85%
+	EnableCloudRules      bool     `json:"enable_cloud_rules"`      // Auto hot-update Cloud CVE & OWASP CRS feed
+	CloudRuleFeedURL      string   `json:"cloud_rule_feed_url"`     // Optional custom mirror URL
+	EnableWebshellScan    bool     `json:"enable_webshell_scan"`    // Read-only /www/wwwroot webshell monitor
+	WebshellDirs          []string `json:"webshell_dirs"`           // Default ["/www/wwwroot"]
 }
 
 // WebhookConfig configures instant push alerts across Telegram, WeCom, DingTalk, and Feishu.
@@ -147,9 +159,44 @@ type BaotaEnvStatus struct {
 	SSHPort           int    `json:"ssh_port"`
 	VhostDir          string `json:"vhost_dir"`
 	LogsDir           string `json:"logs_dir"`
-	CDNRealIPConfPath string `json:"cdn_realip_conf_path"`
-	CDNRealIPActive   bool   `json:"cdn_realip_active"`
-	DirectCDNHits     int64  `json:"direct_cdn_hits"` // Non-zero means CDN edge IPs are hitting Nginx without real_ip!
+	CDNRealIPConfPath      string `json:"cdn_realip_conf_path"`
+	CDNRealIPActive        bool   `json:"cdn_realip_active"`
+	EmergencyLimitConfPath string `json:"emergency_limit_conf_path"`
+	EmergencyLimitActive   bool   `json:"emergency_limit_active"`
+	DirectCDNHits          int64  `json:"direct_cdn_hits"`
+}
+
+// AdminAuditEntry records panel logins, 2FA events, emergency toggles, and configuration changes.
+type AdminAuditEntry struct {
+	ID        int64  `json:"id"`
+	Timestamp int64  `json:"timestamp"`
+	Username  string `json:"username"`
+	IP        string `json:"ip"`
+	Action    string `json:"action"`
+	Detail    string `json:"detail"`
+	Status    string `json:"status"` // "ok" | "fail" | "warn"
+}
+
+// WebshellFinding records a read-only detected suspicious script under webroot directories.
+type WebshellFinding struct {
+	ID         string `json:"id"`
+	FilePath   string `json:"file_path"`
+	RuleName   string `json:"rule_name"`
+	Severity   string `json:"severity"`
+	Snippet    string `json:"snippet"`
+	ModTime    int64  `json:"mod_time"`
+	SizeBytes  int64  `json:"size_bytes"`
+	DetectedAt int64  `json:"detected_at"`
+}
+
+// CloudRulesStatus describes the live OWASP CRS + Cloud CVE rule engine state.
+type CloudRulesStatus struct {
+	Version      string `json:"version"`
+	RuleCount    int    `json:"rule_count"`
+	ScannerCount int    `json:"scanner_count"`
+	LastSyncAt   int64  `json:"last_sync_at"`
+	Source       string `json:"source"`
+	LastError    string `json:"last_error,omitempty"`
 }
 
 // NetworkTelemetry holds real-time L3/L4 host NIC throughput and TCP state metrics for DDoS detection.

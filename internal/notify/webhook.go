@@ -88,7 +88,7 @@ func (d *Dispatcher) DispatchAll(cfg model.WebhookConfig, title, body string) er
 		return fmt.Errorf("请至少填写一个机器人通道配置 (Telegram / 企业微信 / 钉钉 / 飞书)")
 	}
 	if len(errs) > 0 {
-		return fmt.Errorf(strings.Join(errs, "; "))
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
 	}
 	return nil
 }

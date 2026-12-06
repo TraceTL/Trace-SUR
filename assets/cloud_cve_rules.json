@@ -1,0 +1,232 @@
+{
+  "version": "2026.12.06-r1",
+  "updated_at": "2026-12-06T13:00:00Z",
+  "source": "Trace Cloud CVE & OWASP CRS Feed",
+  "rules": [
+    {
+      "id": "CVE-2021-44228",
+      "category": "rce",
+      "severity": "critical",
+      "label": "Log4Shell JNDI 远程代码执行",
+      "score": 8,
+      "targets": ["uri", "ua", "referer", "body"],
+      "patterns": ["${jndi:ldap://", "${jndi:rmi://", "${jndi:dns://", "${jndi:iiop://", "${lower:j}${lower:n}${lower:d}${lower:i}"]
+    },
+    {
+      "id": "CVE-2022-22965",
+      "category": "rce",
+      "severity": "critical",
+      "label": "Spring4Shell 类加载器 RCE",
+      "score": 8,
+      "targets": ["uri", "body"],
+      "patterns": ["class.module.classloader.resources.context.parent.pipeline", "class.module.classloader.urls"]
+    },
+    {
+      "id": "CVE-2024-4577",
+      "category": "rce",
+      "severity": "critical",
+      "label": "PHP-CGI 参数注入 RCE",
+      "score": 8,
+      "targets": ["uri"],
+      "patterns": ["%ad-d+allow_url_include", "allow_url_include=1", "auto_prepend_file=php://input"]
+    },
+    {
+      "id": "CVE-2025-29927",
+      "category": "rce",
+      "severity": "critical",
+      "label": "Next.js Middleware 鉴权绕过探测",
+      "score": 7,
+      "targets": ["uri", "body"],
+      "patterns": ["x-middleware-subrequest", "middleware:middleware:middleware"]
+    },
+    {
+      "id": "CVE-2024-36401",
+      "category": "rce",
+      "severity": "critical",
+      "label": "GeoServer XPath 表达式注入 RCE",
+      "score": 8,
+      "targets": ["uri", "body"],
+      "patterns": ["java.lang.runtime.getruntime().exec", "exec(java.lang.runtime"]
+    },
+    {
+      "id": "CVE-2023-22527",
+      "category": "rce",
+      "severity": "critical",
+      "label": "Atlassian Confluence OGNL 模板注入 RCE",
+      "score": 8,
+      "targets": ["uri", "body"],
+      "patterns": ["#freemarker.template.utility.execute", "struts.ognl.valuestack", "template/aui/text-inline.vm"]
+    },
+    {
+      "id": "CVE-2022-26134",
+      "category": "rce",
+      "severity": "critical",
+      "label": "Confluence / Struts2 OGNL 远程执行",
+      "score": 8,
+      "targets": ["uri", "body"],
+      "patterns": ["@java.lang.runtime@getruntime()", "ognlcontext", "opensymphony.xwork2"]
+    },
+    {
+      "id": "CVE-2018-20062",
+      "category": "rce",
+      "severity": "critical",
+      "label": "ThinkPHP 5.x invokefunction 远程执行",
+      "score": 8,
+      "targets": ["uri", "body"],
+      "patterns": ["invokefunction&function=call_user_func_array", "s=index/\\think\\app/invokefunction", "think\\container/invokefunction", "pearcmd&+config-create"]
+    },
+    {
+      "id": "CVE-2019-1003000",
+      "category": "rce",
+      "severity": "critical",
+      "label": "Fastjson / Jackson 反序列化 AutoType 利用",
+      "score": 7,
+      "targets": ["body"],
+      "patterns": ["\"@type\":\"com.sun.rowset.jdbcrowsetimpl\"", "\"@type\":\"org.apache.xbean", "\"@type\":\"java.net.inet4address\"", "ch.qos.logback.core.db.jndiconnectionsource"]
+    },
+    {
+      "id": "CVE-2023-46604",
+      "category": "rce",
+      "severity": "critical",
+      "label": "Apache ActiveMQ / PHPUnit 远程利用探测",
+      "score": 7,
+      "targets": ["uri"],
+      "patterns": ["/vendor/phpunit/phpunit/src/util/php/eval-stdin.php", "/phpunit/src/util/php/eval-stdin.php"]
+    },
+    {
+      "id": "CVE-2024-21887",
+      "category": "rce",
+      "severity": "critical",
+      "label": "Ivanti / VPN 网关命令注入探测",
+      "score": 7,
+      "targets": ["uri"],
+      "patterns": ["/api/v1/totp/user-backup-code/../../", "/dana-na/auth/url_default/welcome.cgi"]
+    },
+    {
+      "id": "CVE-2021-41773",
+      "category": "lfi",
+      "severity": "critical",
+      "label": "Apache HTTPd 路径穿越与 CGI 泄露",
+      "score": 7,
+      "targets": ["uri"],
+      "patterns": ["/cgi-bin/.%2e/.%2e/", "/icons/.%2e/%2e%2e/", "/cgi-bin/%%32%65%%32%65/"]
+    },
+    {
+      "id": "CVE-2024-3400",
+      "category": "rce",
+      "severity": "critical",
+      "label": "边界网关设备全局命令注入探测",
+      "score": 7,
+      "targets": ["uri"],
+      "patterns": ["/ssl-vpn/hipreport.esp", "/global-protect/login.esp"]
+    },
+    {
+      "id": "CVE-2020-5902",
+      "category": "lfi",
+      "severity": "critical",
+      "label": "F5 BIG-IP TMUI 目录穿越利用",
+      "score": 7,
+      "targets": ["uri"],
+      "patterns": ["/tmui/login.jsp/..;/", "/hsqldb;"]
+    },
+    {
+      "id": "CVE-2023-38606",
+      "category": "rce",
+      "severity": "high",
+      "label": "WordPress / Halo / CMS 已知敏感接口利用",
+      "score": 6,
+      "targets": ["uri"],
+      "patterns": ["/wp-content/plugins/wp-file-manager/lib/php/connector.minimal.php", "/xmlrpc.php?rsd", "/actuator/gateway/routes", "/actuator/heapdump", "/actuator/env"]
+    },
+    {
+      "id": "CLOUD-SSRF-001",
+      "category": "rce",
+      "severity": "critical",
+      "label": "云主机元数据 SSRF 窃取攻击",
+      "score": 7,
+      "targets": ["uri", "body"],
+      "patterns": ["169.254.169.254/latest/meta-data", "100.100.100.200/latest/meta-data", "metadata.google.internal/computeMetadata", "file:///etc/passwd", "gopher://127.0.0.1", "dict://127.0.0.1"]
+    },
+    {
+      "id": "CLOUD-XXE-001",
+      "category": "rce",
+      "severity": "critical",
+      "label": "XML 外部实体注入 (XXE)",
+      "score": 7,
+      "targets": ["body", "uri"],
+      "patterns": ["<!entity ", "<!doctype ", "system \"file://", "system 'file://", "php://filter/convert.base64-encode"]
+    },
+    {
+      "id": "CLOUD-SSTI-001",
+      "category": "rce",
+      "severity": "high",
+      "label": "服务端模板注入 (SSTI)",
+      "score": 6,
+      "targets": ["uri", "body"],
+      "patterns": ["{{7*7}}", "${7*7}", "{{config.items()}}", "__class__.__mro__", "__subclasses__()", "cycler.__init__.__globals__"]
+    },
+    {
+      "id": "CLOUD-LEAK-001",
+      "category": "lfi",
+      "severity": "high",
+      "label": "敏感配置 / 源码仓库 / 数据库备份探测",
+      "score": 6,
+      "targets": ["uri"],
+      "patterns": ["/.env", "/.git/config", "/.git/head", "/.svn/entries", "/.ds_store", "/wp-config.php.bak", "/config.php.swp", "/backup.sql", "/dump.sql", "/www.zip", "/wwwroot.zip", "/web.config", "/application.yml", "/.aws/credentials", "/.ssh/id_rsa"]
+    },
+    {
+      "id": "CLOUD-SHELL-001",
+      "category": "rce",
+      "severity": "critical",
+      "label": "WebShell 后门路径与一句话探活",
+      "score": 7,
+      "targets": ["uri", "body"],
+      "patterns": ["eval($_post", "eval($_request", "assert($_post", "php://input", "shell.php", "c99.php", "r57.php", "wso.php", "b374k.php", "behinder", "godzilla"]
+    },
+    {
+      "id": "CLOUD-SQLI-002",
+      "category": "sqli",
+      "severity": "critical",
+      "label": "高危 SQL 报错注入与盲注特征",
+      "score": 6,
+      "targets": ["uri", "body"],
+      "patterns": ["extractvalue(1,concat", "updatexml(1,concat", "waitfor delay '0:", "pg_sleep(", "dbms_pipe.receive_message", "benchmark(1000000", "into outfile ", "into dumpfile ", "load_file("]
+    },
+    {
+      "id": "CLOUD-NOSQL-001",
+      "category": "sqli",
+      "severity": "high",
+      "label": "NoSQL / MongoDB 运算符注入",
+      "score": 6,
+      "targets": ["uri", "body"],
+      "patterns": ["[$ne]=", "{\"$ne\":", "{\"$gt\":", "{\"$where\":", "{\"$regex\":"]
+    },
+    {
+      "id": "CLOUD-PHP-002",
+      "category": "rce",
+      "severity": "critical",
+      "label": "PHP 伪协议文件包含与反序列化",
+      "score": 7,
+      "targets": ["uri", "body"],
+      "patterns": ["php://filter/read=", "expect://", "phar://", "zip://", "data://text/plain;base64"]
+    },
+    {
+      "id": "CLOUD-NODE-001",
+      "category": "rce",
+      "severity": "critical",
+      "label": "Node.js 原型链污染与子进程注入",
+      "score": 7,
+      "targets": ["uri", "body"],
+      "patterns": ["__proto__[", "constructor.prototype", "child_process.exec", "require('child_process')", "require(\"child_process\")"]
+    },
+    {
+      "id": "CLOUD-DOCKER-001",
+      "category": "rce",
+      "severity": "high",
+      "label": "容器 / Kubernetes / Redis 未授权探测",
+      "score": 6,
+      "targets": ["uri"],
+      "patterns": ["/containers/json", "/v2/_catalog", "/api/v1/namespaces/default/secrets", "/debug/pprof/cmdline", "/solr/admin/cores"]
+    }
+  ]
+}

@@ -363,6 +363,34 @@ CREATE TABLE IF NOT EXISTS daily_referer_stats (
 	static_bytes INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (node_id, site_id, day_str, ref_domain)
 );
+
+CREATE TABLE IF NOT EXISTS admin_audit_logs (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts INTEGER NOT NULL,
+	username TEXT NOT NULL,
+	ip TEXT NOT NULL,
+	action TEXT NOT NULL,
+	detail TEXT NOT NULL,
+	status TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON admin_audit_logs(ts DESC);
+
+CREATE TABLE IF NOT EXISTS ssh_offense_history (
+	ip TEXT PRIMARY KEY,
+	strikes INTEGER NOT NULL DEFAULT 0,
+	last_ts INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS webshell_findings (
+	id TEXT PRIMARY KEY,
+	file_path TEXT NOT NULL UNIQUE,
+	rule_name TEXT NOT NULL,
+	severity TEXT NOT NULL,
+	snippet TEXT NOT NULL,
+	mod_time INTEGER NOT NULL,
+	size_bytes INTEGER NOT NULL,
+	detected_at INTEGER NOT NULL
+);
 `
 	if _, err := e.statsDB.Exec(schema); err != nil {
 		return err
@@ -417,17 +445,26 @@ func DefaultSecurityPolicy() model.SecurityPolicy {
 		AutoMitigate:        false,
 		AutoBanDurationSec:  3600,
 		WAFAutoBanHits:      5,
-		EnableSSHGuard:      true,
-		EnableSSHPortBlock:  false,
-		SSHMaxFails:         5,
-		SSLWarnDays:         14,
-		DefendedRegion:      "北京",
-		GeoBlockMode:        "off",
-		GeoCountries:        []string{},
-		GeoAllowSpiders:     true,
-		AutoBlockFakeSpider: false,
-		EnableUptimeCheck:   true,
-		TamperKeywords:      []string{"澳门新葡京", "博彩", "六合彩", "时时彩", "真人荷官", "黄色视频"},
+		EnableSSHGuard:        true,
+		EnableSSHPortBlock:    true,
+		SSHAutoBan:            true,
+		SSHTieredBan:          true,
+		SSHMaxFails:           5,
+		SSLWarnDays:           14,
+		DefendedRegion:        "北京",
+		GeoBlockMode:          "off",
+		GeoCountries:          []string{},
+		GeoAllowSpiders:       true,
+		AutoBlockFakeSpider:   false,
+		EnableUptimeCheck:     true,
+		TamperKeywords:        []string{"澳门新葡京", "博彩", "六合彩", "时时彩", "真人荷官", "黄色视频"},
+		EmergencyMode:         "auto",
+		EmergencyPauseAllBans: false,
+		UnderAttackQPS:        150.0,
+		UnderAttackCPU:        85.0,
+		EnableCloudRules:      true,
+		EnableWebshellScan:    true,
+		WebshellDirs:          []string{"/www/wwwroot"},
 	}
 }
 
@@ -496,11 +533,16 @@ func (e *Engine) loadOrInitSettings() error {
 		var s model.PanelSettings
 		if jsonErr := json.Unmarshal([]byte(raw), &s); jsonErr == nil {
 			// Also load secret fields stored alongside
-			var pwHash, jwtSec string
+			var pwHash, jwtSec, totpSec string
 			_ = e.statsDB.QueryRow(`SELECT v FROM kv_store WHERE k = 'admin_password_hash'`).Scan(&pwHash)
 			_ = e.statsDB.QueryRow(`SELECT v FROM kv_store WHERE k = 'jwt_secret'`).Scan(&jwtSec)
+			_ = e.statsDB.QueryRow(`SELECT v FROM kv_store WHERE k = 'admin_totp_secret'`).Scan(&totpSec)
 			s.PasswordHash = pwHash
 			s.JWTSecret = jwtSec
+			s.TOTPSecret = totpSec
+			if s.TOTPSecret == "" {
+				s.TOTPEnabled = false
+			}
 			if s.PasswordHash != "" {
 				s.Initialized = true
 			}
@@ -524,6 +566,17 @@ func (e *Engine) loadOrInitSettings() error {
 			}
 			if len(s.Security.TamperKeywords) == 0 {
 				s.Security.TamperKeywords = []string{"澳门新葡京", "博彩", "六合彩", "时时彩", "真人荷官", "黄色视频"}
+			}
+			if s.Security.EmergencyMode == "" {
+				s.Security.EmergencyMode = "auto"
+				s.Security.UnderAttackQPS = 150.0
+				s.Security.UnderAttackCPU = 85.0
+				s.Security.SSHAutoBan = true
+				s.Security.SSHTieredBan = true
+				s.Security.EnableSSHPortBlock = true
+				s.Security.EnableCloudRules = true
+				s.Security.EnableWebshellScan = true
+				s.Security.WebshellDirs = []string{"/www/wwwroot"}
 			}
 			s.Update.Repo = "TraceTL/Trace-SUR"
 			e.syncLegacyWhitelistIPs(s.WhitelistIPs)
@@ -577,7 +630,7 @@ func (e *Engine) loadOrInitSettings() error {
 		AgentToken:       "trace_agent_" + randomHex(16),
 		GlobalFilter:     DefaultFilterRule(),
 		WhitelistIPs:     []string{"127.0.0.1", "::1"},
-		TrustedCDN:       true,
+		TrustedCDN:       false,
 		SMTP: model.SMTPConfig{
 			Port:        465,
 			UseTLS:      true,
@@ -611,6 +664,12 @@ func (e *Engine) SaveSettings(s model.PanelSettings) error {
 	if s.AgentToken == "" {
 		s.AgentToken = e.settings.AgentToken
 	}
+	if s.TOTPEnabled && s.TOTPSecret == "" {
+		s.TOTPSecret = e.settings.TOTPSecret
+	}
+	if !s.TOTPEnabled {
+		s.TOTPSecret = ""
+	}
 	e.settings = s
 	e.cfgMu.Unlock()
 
@@ -627,6 +686,7 @@ func (e *Engine) SaveSettings(s model.PanelSettings) error {
 	_, _ = tx.Exec(`INSERT INTO kv_store(k, v) VALUES('panel_settings', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b))
 	_, _ = tx.Exec(`INSERT INTO kv_store(k, v) VALUES('admin_password_hash', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, s.PasswordHash)
 	_, _ = tx.Exec(`INSERT INTO kv_store(k, v) VALUES('jwt_secret', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, s.JWTSecret)
+	_, _ = tx.Exec(`INSERT INTO kv_store(k, v) VALUES('admin_totp_secret', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, s.TOTPSecret)
 	return tx.Commit()
 }
 

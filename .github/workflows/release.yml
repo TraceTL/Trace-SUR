@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag version (e.g. v2.2.1)'
+        description: 'Release tag version (e.g. v2.3.0)'
         required: true
-        default: 'v2.2.1'
+        default: 'v2.3.0'
 
 permissions:
   contents: write
@@ -31,7 +31,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version-file: 'go.mod'
           cache: true
 
       - name: Download Official ip2region.xdb
