@@ -203,8 +203,10 @@ func (l *IPLocator) initFallbackCIDRs() {
 	}
 }
 
-// ExtractRealIP resolves the genuine client IP behind CDN/reverse proxies while stripping ports.
-func ExtractRealIP(directIP, xff, cfIP, xRealIP string, trustCDN bool) string {
+// ExtractRealIP resolves the genuine client IP behind CDN/reverse proxies using GoAccess/CrowdSec
+// right-to-left trusted hop stripping. It ONLY trusts forwarded headers when directIP is itself
+// a loopback, private reverse proxy, or known/configured CDN edge IP — preventing direct-to-origin spoofing.
+func ExtractRealIP(directIP, xff, cfIP, xRealIP string, trustCDN bool, customCDNs ...string) string {
 	cleanIP := func(raw string) string {
 		raw = strings.TrimSpace(raw)
 		if raw == "" || raw == "-" {
@@ -220,33 +222,35 @@ func ExtractRealIP(directIP, xff, cfIP, xRealIP string, trustCDN bool) string {
 		return ""
 	}
 
-	if trustCDN {
+	normDirect := cleanIP(directIP)
+	if normDirect == "" {
+		normDirect = "0.0.0.0"
+	}
+
+	// Only honor proxy headers if trustCDN is enabled AND the socket peer is a trusted proxy/CDN!
+	if trustCDN && IsTrustedCDNOrProxy(normDirect, customCDNs) {
 		if ip := cleanIP(cfIP); ip != "" {
 			return ip
 		}
 		if xff != "" && xff != "-" {
 			parts := strings.Split(xff, ",")
-			for _, part := range parts {
-				ip := cleanIP(part)
-				if ip == "" {
+			// Walk right-to-left skipping trusted proxies/CDN edges to extract true client IP
+			for i := len(parts) - 1; i >= 0; i-- {
+				candidate := cleanIP(parts[i])
+				if candidate == "" {
 					continue
 				}
-				parsed := net.ParseIP(ip)
-				if parsed != nil && !parsed.IsPrivate() && !parsed.IsLoopback() {
-					return ip
+				if !IsTrustedCDNOrProxy(candidate, customCDNs) {
+					return candidate
 				}
 			}
-			// If all hops are private, take the first valid hop
-			if ip := cleanIP(parts[0]); ip != "" {
-				return ip
+			if first := cleanIP(parts[0]); first != "" {
+				return first
 			}
 		}
 		if ip := cleanIP(xRealIP); ip != "" {
 			return ip
 		}
 	}
-	if ip := cleanIP(directIP); ip != "" {
-		return ip
-	}
-	return "0.0.0.0"
+	return normDirect
 }

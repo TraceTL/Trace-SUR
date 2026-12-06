@@ -88,22 +88,20 @@ export function SlidingTabs<T extends string>({
   );
 }
 
-// Page container transition
+// Non-blocking page transition: mounts new page immediately with smooth fade+lift
+// (avoids Framer Motion AnimatePresence mode="wait" exit deadlock with nested layoutId tabs & ECharts!)
 export const PageMotion: React.FC<{ pageKey: string; children: React.ReactNode }> = ({
   pageKey,
   children,
 }) => (
-  <AnimatePresence mode="wait">
-    <motion.div
-      key={pageKey}
-      initial={{ opacity: 0, y: 10 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: -6 }}
-      transition={{ duration: 0.2, ease: MATERIAL_EASE }}
-    >
-      {children}
-    </motion.div>
-  </AnimatePresence>
+  <motion.div
+    key={pageKey}
+    initial={{ opacity: 0, y: 8 }}
+    animate={{ opacity: 1, y: 0 }}
+    transition={{ duration: 0.2, ease: MATERIAL_EASE }}
+  >
+    {children}
+  </motion.div>
 );
 
 // Staggered card wrapper

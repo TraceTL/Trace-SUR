@@ -175,22 +175,13 @@ func (m *Manager) runSiteTailer(w *siteTailer) {
 				if hasCP && curInode == ident && offset <= size {
 					_, _ = file.Seek(offset, io.SeekStart)
 				} else if !hasCP {
-					// First attach: read up to last 8MB of recent traffic for instant onboarding without stalling on huge logs
-					const bootstrapWindow = 8 * 1024 * 1024
-					if size > bootstrapWindow {
-						offset = size - bootstrapWindow
-						_, _ = file.Seek(offset, io.SeekStart)
-						// Discard partial leading line
-						tmpR := bufio.NewReaderSize(file, 65536)
-						discarded, _ := tmpR.ReadString('\n')
-						offset += int64(len(discarded))
-						_, _ = file.Seek(offset, io.SeekStart)
-					} else {
-						offset = 0
-						_, _ = file.Seek(0, io.SeekStart)
-					}
+					// Zero-spike production onboarding: start strictly from EOF (0 historical replay)
+					// so installing on Baota/production servers with large logs uses ~0% CPU & RAM!
+					offset = size
+					_, _ = file.Seek(offset, io.SeekStart)
 					curInode = ident
 					hasCP = true
+					m.store.SaveCheckpoint(siteID, logPath, curInode, offset)
 				} else {
 					// File rotated or truncated while closed
 					offset = 0
@@ -233,7 +224,7 @@ func (m *Manager) runSiteTailer(w *siteTailer) {
 					if strings.HasSuffix(chunk, "\n") {
 						fullLine := partialLine + chunk
 						partialLine = ""
-						if ent, ok := m.parser.ParseAccessLine(latestSite.NodeID, siteID, defaultHost, fullLine, rule, settings.TrustedCDN); ok {
+						if ent, ok := m.parser.ParseAccessLine(latestSite.NodeID, siteID, defaultHost, fullLine, rule, settings.TrustedCDN, settings.CustomCDNBlocks...); ok {
 							if m.onEntry != nil {
 								m.onEntry(ent)
 							}

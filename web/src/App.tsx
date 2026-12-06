@@ -20,12 +20,16 @@ import {
   AlertCircle,
   Radar,
   LockKeyhole,
+  Layers,
 } from 'lucide-react';
 import { apiFetch, TimePreset, TimeRangeState } from './api';
 import { TLLogo } from './components/TLLogo';
-import { BlockIPModal, SnippetModal } from './components/Modals';
+import { BlockIPModal, SecurityEventDetailDrawer, SnippetModal } from './components/Modals';
 import { PageMotion } from './components/MotionPrimitives';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { SiteSelectorDropdown } from './components/SiteSelectorDropdown';
 import { LoginPage } from './pages/LoginPage';
+import { SetupWizardPage } from './pages/SetupWizardPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { SitesPage } from './pages/SitesPage';
 import { SpidersPage } from './pages/SpidersPage';
@@ -57,8 +61,11 @@ type NavKey =
 
 export const App: React.FC = () => {
   const [booting, setBooting] = useState(true);
+  const [initialized, setInitialized] = useState(true);
   const [authed, setAuthed] = useState(false);
   const [username, setUsername] = useState('admin');
+  const [panelVersion, setPanelVersion] = useState('2.1.0');
+  const [baotaInfo, setBaotaInfo] = useState<any>(null);
   const [autoRefreshSec, setAutoRefreshSec] = useState(10);
 
   const [nav, setNav] = useState<NavKey>('overview');
@@ -71,6 +78,7 @@ export const App: React.FC = () => {
   const [refreshTick, setRefreshTick] = useState(0);
 
   const [blockModalIP, setBlockModalIP] = useState<string | null>(null);
+  const [inspectEventId, setInspectEventId] = useState<number | null>(null);
   const [snippetModal, setSnippetModal] = useState<{ open: boolean; siteId: string; logPath: string }>({
     open: false,
     siteId: 'all',
@@ -89,8 +97,11 @@ export const App: React.FC = () => {
   const loadBootstrap = async () => {
     try {
       const res = await apiFetch('/api/v1/public/bootstrap');
+      setInitialized(res.initialized !== false);
       setAuthed(!!res.authenticated);
       if (res.username) setUsername(res.username);
+      if (res.version) setPanelVersion(res.version);
+      if (res.baota) setBaotaInfo(res.baota);
       if (typeof res.auto_refresh === 'number') setAutoRefreshSec(res.auto_refresh);
     } catch {
       setAuthed(false);
@@ -137,6 +148,21 @@ export const App: React.FC = () => {
     );
   }
 
+  // Fresh install one-time admin registration wizard (#6)
+  if (!initialized) {
+    return (
+      <SetupWizardPage
+        baotaInfo={baotaInfo}
+        onCompleted={(u) => {
+          setInitialized(true);
+          setUsername(u);
+          setAuthed(true);
+          loadBootstrap();
+        }}
+      />
+    );
+  }
+
   if (!authed) {
     return (
       <LoginPage
@@ -153,7 +179,7 @@ export const App: React.FC = () => {
     { key: 'sites', label: '网站列表', icon: <Globe className="w-4 h-4" />, group: '实时报表' },
     { key: 'security', label: 'CC/DDoS 与攻击地图', icon: <Radar className="w-4 h-4" />, group: '安全态势', badge: 'HOT' },
     { key: 'sslguard', label: 'SSL 证书与 SSH 防护', icon: <LockKeyhole className="w-4 h-4" />, group: '安全态势' },
-    { key: 'firewall', label: 'IP 封禁防火墙', icon: <ShieldBan className="w-4 h-4" />, group: '安全态势' },
+    { key: 'firewall', label: 'IP 封禁与白名单', icon: <ShieldBan className="w-4 h-4" />, group: '安全态势' },
     { key: 'spiders', label: '蜘蛛统计 (SEO)', icon: <Bot className="w-4 h-4" />, group: '流量画像' },
     { key: 'clients', label: '客户端统计', icon: <MonitorSmartphone className="w-4 h-4" />, group: '流量画像' },
     { key: 'ips', label: 'IP 与归属地统计', icon: <MapPin className="w-4 h-4" />, group: '流量画像' },
@@ -187,30 +213,37 @@ export const App: React.FC = () => {
     <div className="min-h-screen bg-gsurface flex flex-col">
       {/* Top App Bar */}
       <header className="sticky top-0 z-30 h-16 bg-white/95 backdrop-blur border-b border-gdivider px-4 lg:px-6 flex items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 min-w-0">
           <motion.button
             whileTap={{ scale: 0.9 }}
             onClick={() => setSidebarOpen((o) => !o)}
-            className="p-2 rounded-full hover:bg-gsurface text-gmuted transition"
+            className="p-2 rounded-full hover:bg-gsurface text-gmuted transition shrink-0"
             title="展开/收起导航"
           >
             <Menu className="w-5 h-5" />
           </motion.button>
           <TLLogo />
 
-          <div className="hidden sm:flex items-center ml-3">
-            <select
+          {/* Custom Google Material 3 Site Selector Dropdown (#8) */}
+          <div className="hidden sm:flex items-center gap-2 ml-2">
+            <SiteSelectorDropdown
+              sites={sites}
               value={siteId}
-              onChange={(e) => setSiteId(e.target.value)}
-              className="px-3.5 py-1.5 rounded-full bg-gsurface border border-gborder text-xs font-medium text-gtext focus:outline-none focus:border-gblue max-w-[230px] transition"
-            >
-              <option value="all">🌐 全部网站汇总 ({sites.length})</option>
-              {sites.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name}
-                </option>
-              ))}
-            </select>
+              onChange={setSiteId}
+              onManageSites={() => setNav('sites')}
+            />
+
+            {baotaInfo?.detected && baotaInfo?.compat_enabled && (
+              <button
+                type="button"
+                onClick={() => setNav('settings')}
+                title="已自动启用宝塔面板零冲突共生兼容模式"
+                className="hidden xl:inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-ggreen-tint text-ggreen text-[11px] font-semibold hover:opacity-85 transition"
+              >
+                <Layers className="w-3 h-3" />
+                <span>宝塔兼容</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -364,7 +397,7 @@ export const App: React.FC = () => {
               </nav>
 
               <div className="px-5 pt-4 border-t border-gdivider text-[11px] text-gmuted space-y-1 w-[220px]">
-                <div className="font-semibold text-gtext">Trace Engine v2.0.0</div>
+                <div className="font-semibold text-gtext">Trace Engine v{panelVersion}</div>
                 <div>自动刷新: {autoRefreshSec > 0 ? `每 ${autoRefreshSec} 秒` : '已关闭'}</div>
               </div>
             </motion.aside>
@@ -372,6 +405,16 @@ export const App: React.FC = () => {
         </AnimatePresence>
 
         <main className="flex-1 min-w-0 p-4 lg:p-6 max-w-[1600px] mx-auto w-full">
+          {/* Mobile Site Selector + Nav */}
+          <div className="sm:hidden mb-3">
+            <SiteSelectorDropdown
+              sites={sites}
+              value={siteId}
+              onChange={setSiteId}
+              onManageSites={() => setNav('sites')}
+            />
+          </div>
+
           <div className="md:hidden flex items-center gap-1.5 overflow-x-auto pb-3 mb-3 border-b border-gdivider">
             {navItems.map((item) => (
               <button
@@ -387,143 +430,155 @@ export const App: React.FC = () => {
             ))}
           </div>
 
-          <PageMotion pageKey={nav}>
-            {nav === 'overview' && (
-              <OverviewPage
-                siteId={siteId}
-                timeRange={timeRange}
-                refreshTick={refreshTick}
-                sitesCount={sites.length}
-                onNavigate={(p) => setNav(p as NavKey)}
-                onReloadSites={() => {
-                  loadSitesList();
-                  setRefreshTick((t) => t + 1);
-                }}
-                notify={notify}
-              />
-            )}
+          <ErrorBoundary resetKey={nav}>
+            <PageMotion pageKey={nav}>
+              {nav === 'overview' && (
+                <OverviewPage
+                  siteId={siteId}
+                  timeRange={timeRange}
+                  refreshTick={refreshTick}
+                  sitesCount={sites.length}
+                  onNavigate={(p) => setNav(p as NavKey)}
+                  onReloadSites={() => {
+                    loadSitesList();
+                    setRefreshTick((t) => t + 1);
+                  }}
+                  notify={notify}
+                />
+              )}
 
-            {nav === 'sites' && (
-              <SitesPage
-                timeRange={timeRange}
-                refreshTick={refreshTick}
-                onSelectSiteAndView={(id) => {
-                  setSiteId(id);
-                  setNav('overview');
-                }}
-                onOpenSnippet={(sid, lp) => setSnippetModal({ open: true, siteId: sid, logPath: lp })}
-                onSitesChanged={loadSitesList}
-                notify={notify}
-              />
-            )}
+              {nav === 'sites' && (
+                <SitesPage
+                  timeRange={timeRange}
+                  refreshTick={refreshTick}
+                  onSelectSiteAndView={(id) => {
+                    setSiteId(id);
+                    setNav('overview');
+                  }}
+                  onOpenSnippet={(sid, lp) => setSnippetModal({ open: true, siteId: sid, logPath: lp })}
+                  onSitesChanged={loadSitesList}
+                  notify={notify}
+                />
+              )}
 
-            {nav === 'security' && (
-              <SecurityPage
-                siteId={siteId}
-                timeRange={timeRange}
-                refreshTick={refreshTick}
-                onBlockIP={(ip) => setBlockModalIP(ip)}
-                notify={notify}
-              />
-            )}
+              {nav === 'security' && (
+                <SecurityPage
+                  siteId={siteId}
+                  timeRange={timeRange}
+                  refreshTick={refreshTick}
+                  onBlockIP={(ip) => setBlockModalIP(ip)}
+                  onInspectEvent={(id) => setInspectEventId(id)}
+                  notify={notify}
+                />
+              )}
 
-            {nav === 'sslguard' && (
-              <SSLGuardPage
-                timeRange={timeRange}
-                refreshTick={refreshTick}
-                onBlockIP={(ip) => setBlockModalIP(ip)}
-                notify={notify}
-              />
-            )}
+              {nav === 'sslguard' && (
+                <SSLGuardPage
+                  timeRange={timeRange}
+                  refreshTick={refreshTick}
+                  onBlockIP={(ip) => setBlockModalIP(ip)}
+                  onInspectEvent={(id) => setInspectEventId(id)}
+                  notify={notify}
+                />
+              )}
 
-            {nav === 'spiders' && (
-              <SpidersPage
-                siteId={siteId}
-                timeRange={timeRange}
-                refreshTick={refreshTick}
-                onJumpLogs={jumpToLogs}
-                notify={notify}
-              />
-            )}
+              {nav === 'spiders' && (
+                <SpidersPage
+                  siteId={siteId}
+                  timeRange={timeRange}
+                  refreshTick={refreshTick}
+                  onJumpLogs={jumpToLogs}
+                  notify={notify}
+                />
+              )}
 
-            {nav === 'clients' && (
-              <ClientsPage siteId={siteId} timeRange={timeRange} refreshTick={refreshTick} notify={notify} />
-            )}
+              {nav === 'clients' && (
+                <ClientsPage siteId={siteId} timeRange={timeRange} refreshTick={refreshTick} notify={notify} />
+              )}
 
-            {nav === 'ips' && (
-              <IPsPage
-                siteId={siteId}
-                timeRange={timeRange}
-                refreshTick={refreshTick}
-                onBlockIP={(ip) => setBlockModalIP(ip)}
-                onJumpLogs={jumpToLogs}
-                notify={notify}
-              />
-            )}
+              {nav === 'ips' && (
+                <IPsPage
+                  siteId={siteId}
+                  timeRange={timeRange}
+                  refreshTick={refreshTick}
+                  onBlockIP={(ip) => setBlockModalIP(ip)}
+                  onJumpLogs={jumpToLogs}
+                  notify={notify}
+                />
+              )}
 
-            {nav === 'uris' && (
-              <URIsPage
-                siteId={siteId}
-                timeRange={timeRange}
-                refreshTick={refreshTick}
-                onJumpLogs={jumpToLogs}
-                notify={notify}
-              />
-            )}
+              {nav === 'uris' && (
+                <URIsPage
+                  siteId={siteId}
+                  timeRange={timeRange}
+                  refreshTick={refreshTick}
+                  onJumpLogs={jumpToLogs}
+                  notify={notify}
+                />
+              )}
 
-            {nav === 'logs' && (
-              <LogsPage
-                siteId={siteId}
-                timeRange={timeRange}
-                refreshTick={refreshTick}
-                presetFilter={logPreset}
-                onClearPreset={() => setLogPreset(null)}
-                onBlockIP={(ip) => setBlockModalIP(ip)}
-                notify={notify}
-              />
-            )}
+              {nav === 'logs' && (
+                <LogsPage
+                  siteId={siteId}
+                  timeRange={timeRange}
+                  refreshTick={refreshTick}
+                  presetFilter={logPreset}
+                  onClearPreset={() => setLogPreset(null)}
+                  onBlockIP={(ip) => setBlockModalIP(ip)}
+                  notify={notify}
+                />
+              )}
 
-            {nav === 'errors' && (
-              <ErrorsPage
-                siteId={siteId}
-                timeRange={timeRange}
-                refreshTick={refreshTick}
-                onBlockIP={(ip) => setBlockModalIP(ip)}
-                onJumpLogs={jumpToLogs}
-                notify={notify}
-              />
-            )}
+              {nav === 'errors' && (
+                <ErrorsPage
+                  siteId={siteId}
+                  timeRange={timeRange}
+                  refreshTick={refreshTick}
+                  onBlockIP={(ip) => setBlockModalIP(ip)}
+                  onJumpLogs={jumpToLogs}
+                  notify={notify}
+                />
+              )}
 
-            {nav === 'reports' && <ReportsPage siteId={siteId} notify={notify} />}
+              {nav === 'reports' && <ReportsPage siteId={siteId} notify={notify} />}
 
-            {nav === 'firewall' && (
-              <FirewallPage
-                onOpenBlockModal={(ip) => setBlockModalIP(ip)}
-                refreshTick={refreshTick}
-                notify={notify}
-              />
-            )}
+              {nav === 'firewall' && (
+                <FirewallPage
+                  onOpenBlockModal={(ip) => setBlockModalIP(ip)}
+                  refreshTick={refreshTick}
+                  notify={notify}
+                />
+              )}
 
-            {nav === 'settings' && (
-              <SettingsPage
-                onSettingsUpdated={() => {
-                  loadBootstrap();
-                  loadSitesList();
-                  setRefreshTick((t) => t + 1);
-                }}
-                notify={notify}
-              />
-            )}
-          </PageMotion>
+              {nav === 'settings' && (
+                <SettingsPage
+                  onSettingsUpdated={() => {
+                    loadBootstrap();
+                    loadSitesList();
+                    setRefreshTick((t) => t + 1);
+                  }}
+                  notify={notify}
+                />
+              )}
+            </PageMotion>
+          </ErrorBoundary>
         </main>
       </div>
 
-      {/* Global Modals */}
+      {/* Global Modals & Drawers */}
       <BlockIPModal
         ip={blockModalIP}
         siteId={siteId}
         onClose={() => setBlockModalIP(null)}
         onSuccess={() => setRefreshTick((t) => t + 1)}
+        notify={notify}
+      />
+
+      <SecurityEventDetailDrawer
+        eventId={inspectEventId}
+        onClose={() => setInspectEventId(null)}
+        onBlockIP={(ip) => setBlockModalIP(ip)}
+        onChanged={() => setRefreshTick((t) => t + 1)}
         notify={notify}
       />
 

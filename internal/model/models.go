@@ -4,24 +4,28 @@ import "time"
 
 // PanelSettings stores panel-level security, network, alerting, and global monitoring configurations.
 type PanelSettings struct {
-	BrandName        string         `json:"brand_name"`
-	ListenAddr       string         `json:"listen_addr"`
-	Port             int            `json:"port"`
-	SecurityEntrance string         `json:"security_entrance"`
-	AdminUser        string         `json:"admin_user"`
-	PasswordHash     string         `json:"-"`
-	JWTSecret        string         `json:"-"`
-	EnableHTTPS      bool           `json:"enable_https"`
-	TLSCertFile      string         `json:"tls_cert_file"`
-	TLSKeyFile       string         `json:"tls_key_file"`
-	AgentToken       string         `json:"agent_token"`
-	GlobalFilter     FilterRule     `json:"global_filter"`
-	WhitelistIPs     []string       `json:"whitelist_ips"`
-	TrustedCDN       bool           `json:"trusted_cdn"`
-	SMTP             SMTPConfig     `json:"smtp"`
-	Security         SecurityPolicy `json:"security"`
-	Webhook          WebhookConfig  `json:"webhook"`
-	Update           UpdateConfig   `json:"update"`
+	BrandName             string         `json:"brand_name"`
+	Initialized           bool           `json:"initialized"`
+	BaotaCompatMode       bool           `json:"baota_compat_mode"`
+	BaotaCDNRealIPEnabled bool           `json:"baota_cdn_realip_enabled"`
+	CustomCDNBlocks       []string       `json:"custom_cdn_blocks"`
+	ListenAddr            string         `json:"listen_addr"`
+	Port                  int            `json:"port"`
+	SecurityEntrance      string         `json:"security_entrance"`
+	AdminUser             string         `json:"admin_user"`
+	PasswordHash          string         `json:"-"`
+	JWTSecret             string         `json:"-"`
+	EnableHTTPS           bool           `json:"enable_https"`
+	TLSCertFile           string         `json:"tls_cert_file"`
+	TLSKeyFile            string         `json:"tls_key_file"`
+	AgentToken            string         `json:"agent_token"`
+	GlobalFilter          FilterRule     `json:"global_filter"`
+	WhitelistIPs          []string       `json:"whitelist_ips"`
+	TrustedCDN            bool           `json:"trusted_cdn"`
+	SMTP                  SMTPConfig     `json:"smtp"`
+	Security              SecurityPolicy `json:"security"`
+	Webhook               WebhookConfig  `json:"webhook"`
+	Update                UpdateConfig   `json:"update"`
 }
 
 // UpdateConfig stores private GitHub Release repository and read-only token for 1-click self-update.
@@ -33,18 +37,23 @@ type UpdateConfig struct {
 
 // SecurityPolicy configures L3/L4/L7 CC & DDoS detection, passive WAF, SSH guard, SSL checks, and auto-mitigation.
 type SecurityPolicy struct {
-	EnableWAFDetect    bool   `json:"enable_waf_detect"`
-	EnableCCDetect     bool   `json:"enable_cc_detect"`
-	CCWindowSec        int    `json:"cc_window_sec"`        // Default 10s sliding window
-	CCThresholdReqs    int    `json:"cc_threshold_reqs"`    // Default 120 reqs / 10s per IP
-	SYNFloodThreshold  int    `json:"syn_flood_threshold"`  // Default 128 SYN_RECV sockets
-	AutoMitigate       bool   `json:"auto_mitigate"`        // Auto-ban via kernel firewall on threshold breach
-	AutoBanDurationSec int64  `json:"auto_ban_duration_sec"`// Default 3600s (1 hour cooldown)
-	WAFAutoBanHits     int    `json:"waf_auto_ban_hits"`    // Default 5 high-risk WAF payloads -> auto-ban
-	EnableSSHGuard     bool   `json:"enable_ssh_guard"`     // Monitor /var/log/auth.log & /var/log/secure
-	SSHMaxFails        int    `json:"ssh_max_fails"`        // Default 5 failed logins -> auto-ban
-	SSLWarnDays        int    `json:"ssl_warn_days"`        // Default 14 days
-	DefendedRegion     string `json:"defended_region"`      // Map flyline destination e.g. "北京" / "广东" / "上海" / "香港"
+	EnableWAFDetect     bool    `json:"enable_waf_detect"`
+	EnableCCDetect      bool    `json:"enable_cc_detect"`
+	SensitivityLevel    string  `json:"sensitivity_level"`     // "relaxed" | "balanced" | "strict"
+	CCWindowSec         int     `json:"cc_window_sec"`         // Default 10s
+	CCThresholdReqs     int     `json:"cc_threshold_reqs"`     // Default 120
+	CCBurstCapacity     int     `json:"cc_burst_capacity"`     // CrowdSec token-bucket burst allowance (default 60)
+	CCSustainedQPS      float64 `json:"cc_sustained_qps"`      // Sustained refill rate per IP (default 12.0 req/s)
+	WAFScoreThreshold   int     `json:"waf_score_threshold"`   // OWASP CRS anomaly score threshold (default 5)
+	EnableCMSExclusions bool    `json:"enable_cms_exclusions"` // WordPress / phpMyAdmin / Halo / Typecho exclusions
+	SYNFloodThreshold   int     `json:"syn_flood_threshold"`   // Default 128 SYN_RECV sockets
+	AutoMitigate        bool    `json:"auto_mitigate"`         // Auto-ban via kernel firewall on threshold breach
+	AutoBanDurationSec  int64   `json:"auto_ban_duration_sec"` // Default 3600s
+	WAFAutoBanHits      int     `json:"waf_auto_ban_hits"`     // Default 5 high-risk WAF payloads -> auto-ban
+	EnableSSHGuard      bool    `json:"enable_ssh_guard"`      // Monitor /var/log/auth.log & /var/log/secure
+	SSHMaxFails         int     `json:"ssh_max_fails"`         // Default 5 failed logins -> auto-ban
+	SSLWarnDays         int     `json:"ssl_warn_days"`         // Default 14 days
+	DefendedRegion      string  `json:"defended_region"`       // Map flyline destination
 }
 
 // WebhookConfig configures instant push alerts across Telegram, WeCom, DingTalk, and Feishu.
@@ -73,9 +82,12 @@ type SecurityEvent struct {
 	NodeID         string `json:"node_id"`
 	SiteID         string `json:"site_id"`
 	SiteName       string `json:"site_name"`
-	Category       string `json:"category"` // "cc_flood"|"ddos_net"|"sqli"|"xss"|"rce"|"lfi"|"sensitive_probe"|"scanner"|"ssh_brute"
-	Severity       string `json:"severity"` // "critical" | "high" | "medium"
+	Category       string `json:"category"`
+	Severity       string `json:"severity"`
 	AttackLabel    string `json:"attack_label"`
+	RuleID         string `json:"rule_id"`
+	AnomalyScore   int    `json:"anomaly_score"`
+	ScoreBreakdown string `json:"score_breakdown"`
 	SourceIP       string `json:"source_ip"`
 	Country        string `json:"country"`
 	Province       string `json:"province"`
@@ -83,9 +95,52 @@ type SecurityEvent struct {
 	ISP            string `json:"isp"`
 	Method         string `json:"method"`
 	TargetURI      string `json:"target_uri"`
+	UserAgent      string `json:"user_agent"`
 	PayloadSnippet string `json:"payload_snippet"`
 	AutoBanned     bool   `json:"auto_banned"`
 	HitCount       int64  `json:"hit_count"`
+}
+
+// CustomDefenseRule represents a user-defined multi-condition allow/alert/block defense rule.
+type CustomDefenseRule struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Enabled     bool   `json:"enabled"`
+	Priority    int    `json:"priority"`
+	Field       string `json:"field"`        // "uri"|"query"|"ua"|"ip"|"referer"|"method"|"post_body"|"country"|"province"
+	Operator    string `json:"operator"`     // "contains"|"not_contains"|"equals"|"prefix"|"regex"
+	Pattern     string `json:"pattern"`
+	WindowSec   int    `json:"window_sec"`   // 0 = immediate; >0 = sliding rate window
+	Threshold   int    `json:"threshold"`    // >=1 hits in WindowSec
+	Action      string `json:"action"`       // "allow" | "alert" | "block"
+	BanDuration int64  `json:"ban_duration"` // seconds (0 = permanent)
+	HitCount    int64  `json:"hit_count"`
+	CreatedAt   int64  `json:"created_at"`
+	UpdatedAt   int64  `json:"updated_at"`
+}
+
+// WhitelistEntry manages IP/CIDR and URL path exemptions with full audit metadata and 1-click removal.
+type WhitelistEntry struct {
+	ID        string `json:"id"`
+	Type      string `json:"type"`   // "ip" | "uri"
+	Value     string `json:"value"`  // e.g. "203.0.113.8" or "203.0.113.0/24" or "/api/webhook/notify"
+	Remark    string `json:"remark"`
+	Source    string `json:"source"` // "manual" | "security_event" | "system"
+	CreatedAt int64  `json:"created_at"`
+}
+
+// BaotaEnvStatus describes host Baota Panel compatibility state and CDN real_ip integration.
+type BaotaEnvStatus struct {
+	Detected          bool   `json:"detected"`
+	CompatEnabled     bool   `json:"compat_enabled"`
+	PanelDir          string `json:"panel_dir"`
+	PanelPort         int    `json:"panel_port"`
+	SSHPort           int    `json:"ssh_port"`
+	VhostDir          string `json:"vhost_dir"`
+	LogsDir           string `json:"logs_dir"`
+	CDNRealIPConfPath string `json:"cdn_realip_conf_path"`
+	CDNRealIPActive   bool   `json:"cdn_realip_active"`
+	DirectCDNHits     int64  `json:"direct_cdn_hits"` // Non-zero means CDN edge IPs are hitting Nginx without real_ip!
 }
 
 // NetworkTelemetry holds real-time L3/L4 host NIC throughput and TCP state metrics for DDoS detection.

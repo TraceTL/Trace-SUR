@@ -8,12 +8,14 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
 	"trace-panel/assets"
+	"trace-panel/internal/baota"
 	"trace-panel/internal/collector"
 	"trace-panel/internal/firewall"
 	"trace-panel/internal/model"
@@ -25,7 +27,7 @@ import (
 	"trace-panel/internal/updater"
 )
 
-const PanelVersion = "2.0.1"
+const PanelVersion = "2.1.0"
 
 type Server struct {
 	store     *storage.Engine
@@ -156,8 +158,9 @@ func (s *Server) authRequired(next http.HandlerFunc) http.HandlerFunc {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Public & Auth endpoints
+	// Public, Initial Setup Wizard & Auth endpoints
 	mux.HandleFunc("GET /api/v1/public/bootstrap", s.handleBootstrap)
+	mux.HandleFunc("POST /api/v1/public/setup", s.handleInitialSetup)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	mux.HandleFunc("POST /api/v1/auth/password", s.authRequired(s.handleChangePassword))
@@ -183,12 +186,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/errors", s.authRequired(s.handleErrors))
 	mux.HandleFunc("GET /api/v1/snippets", s.authRequired(s.handleSnippets))
 
-	// Security Center: CC/DDoS, Attack Geo Flylines, Passive WAF, SSL & SSH Guard
+	// Security Center: CC/DDoS, Attack Geo Flylines, Forensics, Custom Rules, Whitelist, SSL & Baota Compat
 	mux.HandleFunc("GET /api/v1/security/posture", s.authRequired(s.handleSecurityPosture))
 	mux.HandleFunc("GET /api/v1/security/events", s.authRequired(s.handleSecurityEvents))
-	mux.HandleFunc("POST /api/v1/security/drill", s.authRequired(s.handleSecurityDrill))
+	mux.HandleFunc("GET /api/v1/security/events/{id}", s.authRequired(s.handleSecurityEventDetail))
+	mux.HandleFunc("GET /api/v1/security/whitelist", s.authRequired(s.handleListWhitelist))
+	mux.HandleFunc("POST /api/v1/security/whitelist", s.authRequired(s.handleAddWhitelist))
+	mux.HandleFunc("DELETE /api/v1/security/whitelist", s.authRequired(s.handleRemoveWhitelist))
+	mux.HandleFunc("GET /api/v1/security/rules", s.authRequired(s.handleListCustomRules))
+	mux.HandleFunc("POST /api/v1/security/rules", s.authRequired(s.handleSaveCustomRule))
+	mux.HandleFunc("DELETE /api/v1/security/rules/{id}", s.authRequired(s.handleDeleteCustomRule))
 	mux.HandleFunc("GET /api/v1/security/ssl", s.authRequired(s.handleGetSSLStatus))
 	mux.HandleFunc("POST /api/v1/security/ssl/scan", s.authRequired(s.handleRunSSLScan))
+	mux.HandleFunc("GET /api/v1/baota/status", s.authRequired(s.handleBaotaStatus))
+	mux.HandleFunc("POST /api/v1/baota/cdn-realip", s.authRequired(s.handleBaotaCDNRealIP))
 
 	// Firewall IP Blocker
 	mux.HandleFunc("GET /api/v1/firewall/blocks", s.authRequired(s.handleListBlocks))
@@ -274,13 +285,82 @@ code{background:#F1F3F4;padding:2px 6px;border-radius:4px;color:#202124}</style>
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	settings := s.store.GetSettings()
 	user, ok := s.currentAuthUser(r)
+	var directCDN int64
+	if s.sec != nil {
+		directCDN = s.sec.DirectCDNHits()
+	}
+	btEnv := baota.DetectEnv(settings.BaotaCompatMode, directCDN)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"brand_name":      "Trace",
 		"version":         PanelVersion,
+		"initialized":     settings.Initialized,
 		"authenticated":   ok,
 		"username":        user,
 		"entrance_passed": s.hasEntranceAccess(r),
 		"auto_refresh":    settings.GlobalFilter.AutoRefreshSec,
+		"baota":           btEnv,
+	})
+}
+
+// handleInitialSetup handles the one-time fresh-install admin account registration wizard.
+func (s *Server) handleInitialSetup(w http.ResponseWriter, r *http.Request) {
+	if !s.hasEntranceAccess(r) {
+		writeError(w, http.StatusForbidden, "请通过终端输出的完整安全入口路径进行首次初始化")
+		return
+	}
+	settings := s.store.GetSettings()
+	if settings.Initialized || settings.PasswordHash != "" {
+		writeError(w, http.StatusForbidden, "面板已完成管理员注册，初始化入口已永久锁定")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+	var req struct {
+		Username        string `json:"username"`
+		Password        string `json:"password"`
+		DefendedRegion  string `json:"defended_region"`
+		BaotaCompatMode *bool  `json:"baota_compat_mode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "提交参数格式有误")
+		return
+	}
+	uname := strings.TrimSpace(req.Username)
+	if len(uname) < 2 || len(uname) > 32 {
+		writeError(w, http.StatusBadRequest, "管理员用户名长度需在 2 ~ 32 个字符之间")
+		return
+	}
+	if len(req.Password) < 6 {
+		writeError(w, http.StatusBadRequest, "密码长度至少需要 6 位")
+		return
+	}
+
+	settings.AdminUser = uname
+	settings.PasswordHash = storage.HashPassword(req.Password)
+	settings.Initialized = true
+	if strings.TrimSpace(req.DefendedRegion) != "" {
+		settings.Security.DefendedRegion = strings.TrimSpace(req.DefendedRegion)
+	}
+	if req.BaotaCompatMode != nil {
+		settings.BaotaCompatMode = *req.BaotaCompatMode
+	}
+	if err := s.store.SaveSettings(settings); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	token := signJWT(settings.AdminUser, settings.JWTSecret, 7*24*time.Hour)
+	http.SetCookie(w, &http.Cookie{
+		Name:     "trace_token",
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   7 * 86400,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"username": settings.AdminUser,
 	})
 }
 
@@ -733,13 +813,155 @@ func (s *Server) handleSecurityEvents(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleSecurityDrill(w http.ResponseWriter, _ *http.Request) {
-	if s.sec == nil {
-		writeError(w, http.StatusInternalServerError, "安全引擎未初始化")
+func (s *Server) handleSecurityEventDetail(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的安全事件 ID")
 		return
 	}
-	count := s.sec.SimulateAttackDrill()
-	writeJSON(w, http.StatusOK, map[string]any{"injected_vectors": count})
+	detail, err := s.store.GetSecurityEventForensics(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleListWhitelist(w http.ResponseWriter, r *http.Request) {
+	items, err := s.store.ListWhitelistEntries(r.URL.Query().Get("type"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleAddWhitelist(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+	var req struct {
+		Type   string `json:"type"`   // "ip" | "uri"
+		Value  string `json:"value"`
+		Remark string `json:"remark"`
+		Source string `json:"source"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	entry, err := s.store.AddWhitelistEntry(req.Type, req.Value, req.Remark, req.Source)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// If whitelisting an IP that was previously banned, automatically unban it from kernel firewall!
+	if entry.Type == "ip" && s.fw != nil {
+		_ = s.fw.UnblockIP(entry.Value)
+	}
+	if s.sec != nil {
+		s.sec.ReloadRulesAndWhitelist()
+	}
+	writeJSON(w, http.StatusOK, entry)
+}
+
+func (s *Server) handleRemoveWhitelist(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		id = strings.TrimSpace(r.URL.Query().Get("value"))
+	}
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "缺少要移除的白名单标识")
+		return
+	}
+	if err := s.store.RemoveWhitelistEntry(id); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if s.sec != nil {
+		s.sec.ReloadRulesAndWhitelist()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListCustomRules(w http.ResponseWriter, _ *http.Request) {
+	items, err := s.store.ListCustomRules()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleSaveCustomRule(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 128*1024)
+	var rule model.CustomDefenseRule
+	if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
+		writeError(w, http.StatusBadRequest, "规则格式错误")
+		return
+	}
+	rule.Name = strings.TrimSpace(rule.Name)
+	rule.Pattern = strings.TrimSpace(rule.Pattern)
+	if rule.Name == "" || rule.Pattern == "" {
+		writeError(w, http.StatusBadRequest, "规则名称与匹配内容不能为空")
+		return
+	}
+	if rule.Operator == "regex" {
+		if _, err := regexp.Compile(rule.Pattern); err != nil {
+			writeError(w, http.StatusBadRequest, "正则表达式语法无效: "+err.Error())
+			return
+		}
+	}
+	saved, err := s.store.SaveCustomRule(rule)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.sec != nil {
+		s.sec.ReloadRulesAndWhitelist()
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
+func (s *Server) handleDeleteCustomRule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.store.DeleteCustomRule(id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.sec != nil {
+		s.sec.ReloadRulesAndWhitelist()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleBaotaStatus(w http.ResponseWriter, _ *http.Request) {
+	settings := s.store.GetSettings()
+	var directCDN int64
+	if s.sec != nil {
+		directCDN = s.sec.DirectCDNHits()
+	}
+	env := baota.DetectEnv(settings.BaotaCompatMode, directCDN)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"env":     env,
+		"snippet": baota.BuildCDNRealIPSnippet(settings.CustomCDNBlocks),
+	})
+}
+
+func (s *Server) handleBaotaCDNRealIP(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enable bool `json:"enable"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	settings := s.store.GetSettings()
+	if err := baota.ApplyBaotaCDNRealIP(req.Enable, settings.CustomCDNBlocks); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	settings.BaotaCDNRealIPEnabled = req.Enable
+	_ = s.store.SaveSettings(settings)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": req.Enable})
 }
 
 func (s *Server) handleGetSSLStatus(w http.ResponseWriter, _ *http.Request) {
@@ -883,14 +1105,20 @@ func (s *Server) handleDeleteReport(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 	cfg := s.store.GetSettings()
+	var directCDN int64
+	if s.sec != nil {
+		directCDN = s.sec.DirectCDNHits()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings":    cfg,
 		"agent_token": cfg.AgentToken,
 		"storage":     s.store.GetStorageMetrics(),
+		"baota":       baota.DetectEnv(cfg.BaotaCompatMode, directCDN),
 	})
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 	var incoming model.PanelSettings
 	if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
 		writeError(w, http.StatusBadRequest, "配置参数格式有误")
@@ -898,6 +1126,8 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	cur := s.store.GetSettings()
 	cur.BrandName = "Trace"
+	cur.BaotaCompatMode = incoming.BaotaCompatMode
+	cur.CustomCDNBlocks = incoming.CustomCDNBlocks
 	cur.GlobalFilter = incoming.GlobalFilter
 	cur.WhitelistIPs = incoming.WhitelistIPs
 	cur.TrustedCDN = incoming.TrustedCDN
@@ -943,6 +1173,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	s.collector.SyncSites()
+	if s.sec != nil {
+		s.sec.ReloadRulesAndWhitelist()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": cur})
 }
 
@@ -1043,9 +1276,6 @@ func (s *Server) handleSeedDemo(w http.ResponseWriter, _ *http.Request) {
 	if err := SeedDemoData(s.store, s.parser); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	if s.sec != nil {
-		s.sec.SimulateAttackDrill()
 	}
 	time.Sleep(1800 * time.Millisecond)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

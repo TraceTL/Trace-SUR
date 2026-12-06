@@ -99,7 +99,7 @@ func CheckLatest(repo, token, currentVersion string) (*UpdateInfo, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnauthorized {
-		return nil, fmt.Errorf("私有仓库鉴权失败 (HTTP %d)，请配置只读 GitHub Token (Contents: Read-only)", resp.StatusCode)
+		return nil, fmt.Errorf("未找到可用 Release 或仓库鉴权失败 (HTTP %d)，请确认仓库 %s 已发布 Release（若是私有仓库请填写只读 GitHub Token）", resp.StatusCode, repo)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GitHub API 返回异常状态: HTTP %d", resp.StatusCode)

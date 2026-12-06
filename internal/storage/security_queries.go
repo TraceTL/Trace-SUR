@@ -1,6 +1,9 @@
 package storage
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -8,8 +11,191 @@ import (
 	"trace-panel/internal/model"
 )
 
-// RecordSecurityEvent coalesces repeated bursts within a 60-second window per (source_ip, category, site_id)
-// to prevent attack floods from bloating SQLite while preserving accurate hit_count totals.
+func (e *Engine) syncLegacyWhitelistIPs(ips []string) {
+	now := time.Now().Unix()
+	for _, ip := range ips {
+		ip = strings.TrimSpace(ip)
+		if ip == "" {
+			continue
+		}
+		h := sha1.Sum([]byte("ip:" + ip))
+		id := "wl_" + hex.EncodeToString(h[:6])
+		remark := "系统默认保护回环地址"
+		src := "system"
+		if ip != "127.0.0.1" && ip != "::1" {
+			remark = "管理员配置白名单"
+			src = "manual"
+		}
+		_, _ = e.statsDB.Exec(`INSERT OR IGNORE INTO whitelist_entries(id, w_type, val, remark, source, created_at) VALUES(?,?,?,?,?,?)`,
+			id, "ip", ip, remark, src, now)
+	}
+}
+
+// ==================== Whitelist CRUD ====================
+
+func (e *Engine) ListWhitelistEntries(wType string) ([]model.WhitelistEntry, error) {
+	q := `SELECT id, w_type, val, remark, source, created_at FROM whitelist_entries`
+	var args []any
+	if wType != "" && wType != "all" {
+		q += ` WHERE w_type = ?`
+		args = append(args, wType)
+	}
+	q += ` ORDER BY created_at DESC`
+	rows, err := e.statsDB.Query(q, args...)
+	if err != nil {
+		return []model.WhitelistEntry{}, err
+	}
+	defer rows.Close()
+
+	var list []model.WhitelistEntry
+	for rows.Next() {
+		var item model.WhitelistEntry
+		if rows.Scan(&item.ID, &item.Type, &item.Value, &item.Remark, &item.Source, &item.CreatedAt) == nil {
+			list = append(list, item)
+		}
+	}
+	if list == nil {
+		list = []model.WhitelistEntry{}
+	}
+	return list, nil
+}
+
+func (e *Engine) AddWhitelistEntry(wType, val, remark, source string) (*model.WhitelistEntry, error) {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return nil, fmt.Errorf("白名单内容不能为空")
+	}
+	if wType != "ip" && wType != "uri" {
+		wType = "ip"
+	}
+	if remark == "" {
+		remark = "手动添加豁免白名单"
+	}
+	if source == "" {
+		source = "manual"
+	}
+	now := time.Now().Unix()
+	h := sha1.Sum([]byte(wType + ":" + val))
+	id := "wl_" + hex.EncodeToString(h[:6])
+
+	_, err := e.statsDB.Exec(`
+		INSERT INTO whitelist_entries(id, w_type, val, remark, source, created_at)
+		VALUES(?,?,?,?,?,?)
+		ON CONFLICT(val) DO UPDATE SET remark=excluded.remark, source=excluded.source`,
+		id, wType, val, remark, source, now)
+	if err != nil {
+		return nil, err
+	}
+	if wType == "ip" {
+		e.refreshSettingsWhitelistCache()
+		// Also purge any previous false-positive unbanned security events from this whitelisted IP if desired
+	}
+	return &model.WhitelistEntry{
+		ID:        id,
+		Type:      wType,
+		Value:     val,
+		Remark:    remark,
+		Source:    source,
+		CreatedAt: now,
+	}, nil
+}
+
+func (e *Engine) RemoveWhitelistEntry(idOrVal string) error {
+	idOrVal = strings.TrimSpace(idOrVal)
+	if idOrVal == "127.0.0.1" || idOrVal == "::1" {
+		return fmt.Errorf("禁止移除系统核心本地回环地址保护")
+	}
+	var val string
+	_ = e.statsDB.QueryRow(`SELECT val FROM whitelist_entries WHERE id = ? OR val = ?`, idOrVal, idOrVal).Scan(&val)
+	if val == "127.0.0.1" || val == "::1" {
+		return fmt.Errorf("禁止移除系统核心本地回环地址保护")
+	}
+	_, err := e.statsDB.Exec(`DELETE FROM whitelist_entries WHERE id = ? OR val = ?`, idOrVal, idOrVal)
+	e.refreshSettingsWhitelistCache()
+	return err
+}
+
+func (e *Engine) refreshSettingsWhitelistCache() {
+	entries, err := e.ListWhitelistEntries("ip")
+	if err != nil {
+		return
+	}
+	var ips []string
+	for _, it := range entries {
+		ips = append(ips, it.Value)
+	}
+	s := e.GetSettings()
+	s.WhitelistIPs = ips
+	_ = e.SaveSettings(s)
+}
+
+// ==================== Custom Defense Rules CRUD ====================
+
+func (e *Engine) ListCustomRules() ([]model.CustomDefenseRule, error) {
+	rows, err := e.statsDB.Query(`SELECT payload, hit_count FROM custom_rules ORDER BY priority ASC, updated_at ASC`)
+	if err != nil {
+		return []model.CustomDefenseRule{}, err
+	}
+	defer rows.Close()
+
+	var out []model.CustomDefenseRule
+	for rows.Next() {
+		var raw string
+		var hits int64
+		if rows.Scan(&raw, &hits) == nil {
+			var r model.CustomDefenseRule
+			if json.Unmarshal([]byte(raw), &r) == nil {
+				r.HitCount = hits
+				out = append(out, r)
+			}
+		}
+	}
+	if out == nil {
+		out = []model.CustomDefenseRule{}
+	}
+	return out, nil
+}
+
+func (e *Engine) SaveCustomRule(r model.CustomDefenseRule) (*model.CustomDefenseRule, error) {
+	now := time.Now().Unix()
+	if r.ID == "" {
+		r.ID = "rule_" + RandomHex(5)
+		r.CreatedAt = now
+	}
+	r.UpdatedAt = now
+	if r.Priority <= 0 {
+		if r.Action == "allow" {
+			r.Priority = 10
+		} else {
+			r.Priority = 100
+		}
+	}
+	if r.Threshold <= 0 {
+		r.Threshold = 1
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		return nil, err
+	}
+	_, err = e.statsDB.Exec(`
+		INSERT INTO custom_rules(id, priority, payload, hit_count, updated_at)
+		VALUES(?,?,?,COALESCE((SELECT hit_count FROM custom_rules WHERE id=?),0),?)
+		ON CONFLICT(id) DO UPDATE SET priority=excluded.priority, payload=excluded.payload, updated_at=excluded.updated_at`,
+		r.ID, r.Priority, string(b), r.ID, r.UpdatedAt)
+	return &r, err
+}
+
+func (e *Engine) DeleteCustomRule(id string) error {
+	_, err := e.statsDB.Exec(`DELETE FROM custom_rules WHERE id = ?`, id)
+	return err
+}
+
+func (e *Engine) IncrementCustomRuleHit(id string) {
+	_, _ = e.statsDB.Exec(`UPDATE custom_rules SET hit_count = hit_count + 1 WHERE id = ?`, id)
+}
+
+// ==================== Security Events Storage & Forensics ====================
+
 func (e *Engine) RecordSecurityEvent(ev model.SecurityEvent) error {
 	if ev.Timestamp <= 0 {
 		ev.Timestamp = time.Now().Unix()
@@ -37,9 +223,10 @@ func (e *Engine) RecordSecurityEvent(ev model.SecurityEvent) error {
 	if err == nil && existingID > 0 {
 		_, err = e.statsDB.Exec(`
 			UPDATE security_events
-			SET hit_count = hit_count + ?, ts = ?, auto_banned = MAX(auto_banned, ?), payload_snippet = ?
+			SET hit_count = hit_count + ?, ts = ?, auto_banned = MAX(auto_banned, ?),
+			    payload_snippet = ?, anomaly_score = MAX(anomaly_score, ?), score_breakdown = ?
 			WHERE id = ?`,
-			ev.HitCount, ev.Timestamp, autoBanInt, ev.PayloadSnippet, existingID,
+			ev.HitCount, ev.Timestamp, autoBanInt, ev.PayloadSnippet, ev.AnomalyScore, ev.ScoreBreakdown, existingID,
 		)
 		return err
 	}
@@ -47,11 +234,13 @@ func (e *Engine) RecordSecurityEvent(ev model.SecurityEvent) error {
 	_, err = e.statsDB.Exec(`
 		INSERT INTO security_events (
 			ts, node_id, site_id, site_name, category, severity, attack_label,
-			source_ip, country, province, city, isp, method, target_uri,
+			rule_id, anomaly_score, score_breakdown,
+			source_ip, country, province, city, isp, method, target_uri, user_agent,
 			payload_snippet, auto_banned, hit_count
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		ev.Timestamp, ev.NodeID, ev.SiteID, ev.SiteName, ev.Category, ev.Severity, ev.AttackLabel,
-		ev.SourceIP, ev.Country, ev.Province, ev.City, ev.ISP, ev.Method, ev.TargetURI,
+		ev.RuleID, ev.AnomalyScore, ev.ScoreBreakdown,
+		ev.SourceIP, ev.Country, ev.Province, ev.City, ev.ISP, ev.Method, ev.TargetURI, ev.UserAgent,
 		ev.PayloadSnippet, autoBanInt, ev.HitCount,
 	)
 	return err
@@ -104,7 +293,8 @@ func (e *Engine) ListSecurityEvents(siteID, category, severity, searchIP string,
 	qArgs := append(append([]any{}, args...), pageSize, offset)
 	rows, err := e.statsDB.Query(fmt.Sprintf(`
 		SELECT id, ts, node_id, site_id, site_name, category, severity, attack_label,
-		       source_ip, country, province, city, isp, method, target_uri,
+		       rule_id, anomaly_score, score_breakdown,
+		       source_ip, country, province, city, isp, method, target_uri, user_agent,
 		       payload_snippet, auto_banned, hit_count
 		FROM security_events WHERE %s ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?`, where), qArgs...)
 	if err != nil {
@@ -119,8 +309,9 @@ func (e *Engine) ListSecurityEvents(siteID, category, severity, searchIP string,
 		if rows.Scan(
 			&ev.ID, &ev.Timestamp, &ev.NodeID, &ev.SiteID, &ev.SiteName,
 			&ev.Category, &ev.Severity, &ev.AttackLabel,
+			&ev.RuleID, &ev.AnomalyScore, &ev.ScoreBreakdown,
 			&ev.SourceIP, &ev.Country, &ev.Province, &ev.City, &ev.ISP,
-			&ev.Method, &ev.TargetURI, &ev.PayloadSnippet, &banned, &ev.HitCount,
+			&ev.Method, &ev.TargetURI, &ev.UserAgent, &ev.PayloadSnippet, &banned, &ev.HitCount,
 		) == nil {
 			ev.AutoBanned = banned == 1
 			out = append(out, ev)
@@ -132,7 +323,55 @@ func (e *Engine) ListSecurityEvents(siteID, category, severity, searchIP string,
 	return out, total, nil
 }
 
-// GetAttackPosture aggregates multi-dimensional attack KPIs, China/World geo heatmaps, and live flyline vectors.
+// GetSecurityEventForensics returns full details of a single SecurityEvent plus related raw HTTP logs & whitelist state.
+func (e *Engine) GetSecurityEventForensics(eventID int64) (map[string]any, error) {
+	var ev model.SecurityEvent
+	var banned int
+	err := e.statsDB.QueryRow(`
+		SELECT id, ts, node_id, site_id, site_name, category, severity, attack_label,
+		       rule_id, anomaly_score, score_breakdown,
+		       source_ip, country, province, city, isp, method, target_uri, user_agent,
+		       payload_snippet, auto_banned, hit_count
+		FROM security_events WHERE id = ?`, eventID).Scan(
+		&ev.ID, &ev.Timestamp, &ev.NodeID, &ev.SiteID, &ev.SiteName,
+		&ev.Category, &ev.Severity, &ev.AttackLabel,
+		&ev.RuleID, &ev.AnomalyScore, &ev.ScoreBreakdown,
+		&ev.SourceIP, &ev.Country, &ev.Province, &ev.City, &ev.ISP,
+		&ev.Method, &ev.TargetURI, &ev.UserAgent, &ev.PayloadSnippet, &banned, &ev.HitCount,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("未找到该安全事件记录")
+	}
+	ev.AutoBanned = banned == 1
+
+	// Query up to 15 related raw access logs from this source IP around the event window
+	relatedLogs, _, _ := e.QueryRawLogs(model.LogQueryFilter{
+		IP:        ev.SourceIP,
+		StartTime: ev.Timestamp - 86400,
+		EndTime:   ev.Timestamp + 3600,
+		Page:      1,
+		PageSize:  15,
+	})
+
+	var wlID string
+	_ = e.statsDB.QueryRow(`SELECT id FROM whitelist_entries WHERE w_type='ip' AND val=?`, ev.SourceIP).Scan(&wlID)
+	var uriWlID string
+	if ev.TargetURI != "" {
+		cleanPath := strings.Split(ev.TargetURI, "?")[0]
+		_ = e.statsDB.QueryRow(`SELECT id FROM whitelist_entries WHERE w_type='uri' AND val=?`, cleanPath).Scan(&uriWlID)
+	}
+
+	blockedSet := e.GetBlockedIPSet()
+
+	return map[string]any{
+		"event":            ev,
+		"related_logs":     relatedLogs,
+		"ip_whitelisted":   wlID != "",
+		"uri_whitelisted":  uriWlID != "",
+		"is_blocked_now":   blockedSet[ev.SourceIP],
+	}, nil
+}
+
 func (e *Engine) GetAttackPosture(siteID string, startTS, endTS int64) map[string]any {
 	var conds []string
 	var args []any
@@ -160,7 +399,6 @@ func (e *Engine) GetAttackPosture(siteID string, startTS, endTS int64) map[strin
 		       COUNT(DISTINCT source_ip)
 		FROM security_events WHERE %s`, where), args...).Scan(&totalHits, &eventCount, &autoBanned, &uniqueIPs)
 
-	// 1. Category breakdown
 	type catItem struct {
 		Category string `json:"category"`
 		Label    string `json:"label"`
@@ -185,7 +423,6 @@ func (e *Engine) GetAttackPosture(siteID string, startTS, endTS int64) map[strin
 		categories = []catItem{}
 	}
 
-	// 2. China Provincial Attack Distribution
 	var chinaMap []model.GeoStat
 	pRows, err := e.statsDB.Query(fmt.Sprintf(`
 		SELECT province, SUM(hit_count), COUNT(DISTINCT source_ip)
@@ -205,7 +442,6 @@ func (e *Engine) GetAttackPosture(siteID string, startTS, endTS int64) map[strin
 		chinaMap = []model.GeoStat{}
 	}
 
-	// 3. Global Country Attack Distribution
 	var worldMap []model.GeoStat
 	wRows, err := e.statsDB.Query(fmt.Sprintf(`
 		SELECT country, SUM(hit_count), COUNT(DISTINCT source_ip)
@@ -225,7 +461,6 @@ func (e *Engine) GetAttackPosture(siteID string, startTS, endTS int64) map[strin
 		worldMap = []model.GeoStat{}
 	}
 
-	// 4. Active Flyline Origins (top recent distinct origins for animated arcs)
 	type flyVector struct {
 		SourceIP    string `json:"source_ip"`
 		Country     string `json:"country"`

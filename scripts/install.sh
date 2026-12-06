@@ -93,6 +93,20 @@ echo -e "${BLUE}============================================================${NC
 mkdir -p "${INSTALL_DIR}" "${DATA_DIR}"
 chmod 700 "${DATA_DIR}"
 
+# 自动检测服务器是否装有宝塔面板 (Baota Panel Compatibility Detection)
+BT_DETECTED="0"
+BT_PORT="8888"
+if [[ -d "/www/server/panel" ]] || [[ -f "/etc/init.d/bt" ]]; then
+  BT_DETECTED="1"
+  if [[ -f "/www/server/panel/data/port.pl" ]]; then
+    BT_PORT="$(tr -d '[:space:]' < /www/server/panel/data/port.pl || echo 8888)"
+  fi
+  if [[ "${PANEL_PORT}" == "${BT_PORT}" ]]; then
+    PANEL_PORT="9099"
+  fi
+  echo -e "${YELLOW}[宝塔兼容] 检测到服务器已安装宝塔面板 (端口: ${BT_PORT})，已自动开启宝塔零冲突兼容模式！${NC}"
+fi
+
 TMP_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "${TMP_DIR}"
@@ -242,6 +256,9 @@ echo ""
 echo -e "${GREEN}🎉 恭喜！Trace 网站监控与安全分析面板安装并启动成功！${NC}"
 "${INSTALL_DIR}/trace" info
 echo -e "${YELLOW}💡 运维提示:${NC}"
+if [[ "${BT_DETECTED}" == "1" ]]; then
+  echo -e "   - ${GREEN}[宝塔兼容模式已激活]${NC} 请在「宝塔面板 -> 安全」及云厂商安全组放行 TCP 端口: ${GREEN}${ACTUAL_PORT}${NC}"
+fi
+echo -e "   - 首次安装请使用浏览器打开上方「安全入口地址」，按页面向导创建你的管理员账号与密码"
 echo -e "   - 在 SSH 终端任意位置输入 ${GREEN}trace${NC} 打开面板管理菜单，输入 ${GREEN}trace update${NC} 一键在线平滑升级"
-echo -e "   - 若使用阿里云/腾讯云/AWS 等云服务器，请确保在云安全组放行对应 TCP 端口"
 echo ""

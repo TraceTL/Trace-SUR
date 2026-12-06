@@ -65,12 +65,12 @@ func (e *Engine) networkAndSSHLoop() {
 			peakIPCount := 0
 
 			e.rateMu.Lock()
-			for _, slot := range e.ipRates {
-				if slot.windowID == curWin {
-					if slot.count > peakIPCount {
-						peakIPCount = slot.count
+			for _, slot := range e.buckets {
+				if slot.winID == curWin {
+					if slot.winReqs > peakIPCount {
+						peakIPCount = slot.winReqs
 					}
-					if sec.CCThresholdReqs > 0 && slot.count >= sec.CCThresholdReqs {
+					if slot.alertedWinID == curWin {
 						activeCC++
 					}
 				}
@@ -299,6 +299,9 @@ func (e *Engine) watchSSHAuthLog() {
 					if m := sshFailRegex.FindStringSubmatch(line); len(m) == 3 {
 						user := m[1]
 						ip := m[2]
+						if e.isWhitelisted(ip, "") {
+							continue
+						}
 						now := time.Now().Unix()
 						curWin := now / 300
 						if windowSlot != curWin {
@@ -324,10 +327,13 @@ func (e *Engine) watchSSHAuthLog() {
 							Timestamp:      now,
 							NodeID:         "local",
 							SiteID:         "host",
-							SiteName:       "宿主机 SSH (22)",
+							SiteName:       "宿主机 SSH",
 							Category:       "ssh_brute",
 							Severity:       "high",
 							AttackLabel:    "SSH 暴力破解猜解",
+							RuleID:         "SSH-BRUTE-GUARD",
+							AnomalyScore:   cnt * 2,
+							ScoreBreakdown: fmt.Sprintf("监听系统安全日志: 账号 [%s] 5分钟内连续密码校验失败 %d 次", user, cnt),
 							SourceIP:       ip,
 							Country:        geo.Country,
 							Province:       geo.Province,

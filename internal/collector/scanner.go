@@ -42,6 +42,11 @@ func ScanNginxSites(extraDirs ...string) []model.Site {
 			}
 			ext := strings.ToLower(filepath.Ext(path))
 			base := filepath.Dir(path)
+			fileName := strings.ToLower(filepath.Base(path))
+			// Skip Baota internal / non-business vhosts (0.default.conf, phpmyadmin.conf, trace realip helper)
+			if fileName == "0.default.conf" || fileName == "phpmyadmin.conf" || strings.HasPrefix(fileName, "00_trace_") || strings.HasPrefix(fileName, "panel") {
+				return nil
+			}
 			if ext == ".conf" || strings.HasSuffix(base, "sites-enabled") {
 				sites := parseConfFile(path, dir, visitedFiles)
 				for _, s := range sites {
@@ -102,7 +107,8 @@ func parseConfFile(confPath, rootDir string, visited map[string]bool) []model.Si
 		var cleanDomains []string
 		for _, d := range serverNames {
 			d = strings.TrimSpace(d)
-			if d != "" && d != "_" && d != "localhost" && d != "127.0.0.1" && !strings.HasPrefix(d, "0.") {
+			dl := strings.ToLower(d)
+			if d != "" && d != "_" && dl != "localhost" && dl != "phpmyadmin" && dl != "default" && d != "127.0.0.1" && !strings.HasPrefix(d, "0.") {
 				cleanDomains = append(cleanDomains, d)
 			}
 		}

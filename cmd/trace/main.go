@@ -128,6 +128,13 @@ func runServerCmd(args []string) {
 	defer secEng.Stop()
 
 	existingSites, _ := store.ListSites()
+	// Clean up any legacy auto-scanned Baota internal phpmyadmin pseudo-sites
+	for _, es := range existingSites {
+		if strings.EqualFold(es.Name, "phpmyadmin") && es.Source == "auto_nginx" {
+			_ = store.DeleteSite(es.ID, false)
+		}
+	}
+	existingSites, _ = store.ListSites()
 	if len(existingSites) == 0 {
 		discovered := collector.ScanNginxSites()
 		for _, ds := range discovered {
@@ -137,8 +144,7 @@ func runServerCmd(args []string) {
 			log.Printf("[trace] auto-discovered %d Nginx sites (zero-intrusion read-only mode)", len(discovered))
 		} else if *autoSeed {
 			_ = api.SeedDemoData(store, parser)
-			secEng.SimulateAttackDrill()
-			log.Printf("[trace] seeded sample websites, 7-day analytics, and security attack drill")
+			log.Printf("[trace] seeded sample websites and 7-day analytics")
 		}
 	}
 
@@ -169,20 +175,22 @@ func runServerCmd(args []string) {
 	if settings.EnableHTTPS && settings.TLSCertFile != "" && settings.TLSKeyFile != "" {
 		proto = "https"
 	}
-	initPassHint := "(已修改，可通过 trace password 重置)"
-	if b, err := os.ReadFile(filepath.Join(*dataDir, "initial_credentials.json")); err == nil {
-		var m map[string]string
-		if json.Unmarshal(b, &m) == nil && m["initial_password"] != "" {
-			initPassHint = m["initial_password"]
-		}
+	initStatus := "已完成管理员注册 (遗忘密码可执行 trace password 重置)"
+	if !settings.Initialized {
+		initStatus = "未初始化 — 请首次打开安全入口地址注册创建管理员账号"
 	}
 
 	log.Printf("========================================================")
 	log.Printf("  Trace 网站监控与安全分析面板 v%s 已启动", api.PanelVersion)
 	log.Printf("  本机访问地址: %s://localhost:%d%s", proto, settings.Port, settings.SecurityEntrance)
 	log.Printf("  局域网/外网:  %s://%s:%d%s", proto, detectLocalIP(), settings.Port, settings.SecurityEntrance)
-	log.Printf("  管理员账号:   %s", settings.AdminUser)
-	log.Printf("  初始登录密码: %s", initPassHint)
+	if settings.Initialized {
+		log.Printf("  管理员账号:   %s", settings.AdminUser)
+	}
+	log.Printf("  账号初始化:   %s", initStatus)
+	if settings.BaotaCompatMode {
+		log.Printf("  宝塔兼容模式: 已自动开启 (0历史回放 / 80·443隔离保护)")
+	}
 	log.Printf("  数据存储目录: %s", *dataDir)
 	log.Printf("========================================================")
 
@@ -335,7 +343,9 @@ func runInteractiveCLI(dataDir string) {
 			fmt.Println("✅ Trace 面板服务已重启")
 		case "6":
 			if exec.Command("systemctl", "is-active", "--quiet", "trace-panel").Run() == nil {
-				_ = exec.Command("systemctl", "stop", "trace-panel").Run()
+				// Also remove Baota CDN real_ip standalone helper if present
+	_ = os.Remove("/www/server/panel/vhost/nginx/00_trace_cdn_realip.conf")
+	_ = exec.Command("systemctl", "stop", "trace-panel").Run()
 				fmt.Println("⏹️ Trace 面板服务已停止")
 			} else {
 				_ = exec.Command("systemctl", "start", "trace-panel").Run()
@@ -379,20 +389,20 @@ func printPanelInfo(dataDir string) {
 		proto = "https"
 	}
 	ip := detectLocalIP()
-	initPass := "(已修改或使用自定义密码，可通过 `trace password 新密码` 重置)"
-	if b, err := os.ReadFile(filepath.Join(dataDir, "initial_credentials.json")); err == nil {
-		var m map[string]string
-		if json.Unmarshal(b, &m) == nil && m["initial_password"] != "" {
-			initPass = m["initial_password"]
-		}
+	accountDisplay := s.AdminUser
+	statusHint := "已完成注册 (遗忘密码可通过 `trace password 新密码` 重置)"
+	if !s.Initialized {
+		accountDisplay = "(待首次访问网页向导注册创建)"
+		statusHint = "请直接打开上方带安全入口的网址完成管理员注册"
 	}
 
 	fmt.Println("\n--------------------------------------------------------")
 	fmt.Printf("  面板品牌:        Trace 网站监控与安全分析 (v%s)\n", api.PanelVersion)
 	fmt.Printf("  外网/局域网地址: %s://%s:%d%s\n", proto, ip, s.Port, s.SecurityEntrance)
 	fmt.Printf("  本机访问地址:    %s://localhost:%d%s\n", proto, s.Port, s.SecurityEntrance)
-	fmt.Printf("  管理员账号:      %s\n", s.AdminUser)
-	fmt.Printf("  初始密码参考:    %s\n", initPass)
+	fmt.Printf("  管理员账号:      %s\n", accountDisplay)
+	fmt.Printf("  初始化状态:      %s\n", statusHint)
+	fmt.Printf("  宝塔兼容模式:    %v\n", s.BaotaCompatMode)
 	fmt.Printf("  Agent 接入令牌:  %s\n", s.AgentToken)
 	fmt.Println("--------------------------------------------------------")
 }
@@ -409,6 +419,10 @@ func resetPasswordCLI(dataDir string, args []string) {
 	}
 	defer store.Close()
 	s := store.GetSettings()
+	if s.AdminUser == "" {
+		s.AdminUser = "admin"
+	}
+	s.Initialized = true
 	s.PasswordHash = storage.HashPassword(args[0])
 	if err := store.SaveSettings(s); err != nil {
 		fmt.Printf("保存失败: %v\n", err)
@@ -530,6 +544,8 @@ func cleanupFirewallCLI(dataDir string) {
 func uninstallCLI(dataDir string, removeData bool) {
 	fmt.Println("正在停止服务并清理专用防火墙规则链...")
 	cleanupFirewallCLI(dataDir)
+	// Also remove Baota CDN real_ip standalone helper if present
+	_ = os.Remove("/www/server/panel/vhost/nginx/00_trace_cdn_realip.conf")
 	_ = exec.Command("systemctl", "stop", "trace-panel").Run()
 	_ = exec.Command("systemctl", "disable", "trace-panel").Run()
 	_ = os.Remove("/etc/systemd/system/trace-panel.service")

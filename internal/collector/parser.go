@@ -44,7 +44,7 @@ func NewParser(locator *enricher.IPLocator) *Parser {
 }
 
 // ParseAccessLine parses a raw log line and returns (*model.LogEntry, shouldStore).
-func (p *Parser) ParseAccessLine(nodeID, siteID, defaultHost, line string, rule model.FilterRule, trustCDN bool) (*model.LogEntry, bool) {
+func (p *Parser) ParseAccessLine(nodeID, siteID, defaultHost, line string, rule model.FilterRule, trustCDN bool, customCDNs ...string) (*model.LogEntry, bool) {
 	if !rule.MonitorEnabled {
 		return nil, false
 	}
@@ -55,9 +55,9 @@ func (p *Parser) ParseAccessLine(nodeID, siteID, defaultHost, line string, rule 
 
 	var entry *model.LogEntry
 	if line[0] == '{' {
-		entry = p.parseJSONLine(line, defaultHost, trustCDN)
+		entry = p.parseJSONLine(line, defaultHost, trustCDN, customCDNs...)
 	} else {
-		entry = p.parseCombinedLine(line, defaultHost, trustCDN)
+		entry = p.parseCombinedLine(line, defaultHost, trustCDN, customCDNs...)
 	}
 	if entry == nil {
 		return nil, false
@@ -144,7 +144,7 @@ func (p *Parser) ParseAccessLine(nodeID, siteID, defaultHost, line string, rule 
 	return entry, true
 }
 
-func (p *Parser) parseJSONLine(line, defaultHost string, trustCDN bool) *model.LogEntry {
+func (p *Parser) parseJSONLine(line, defaultHost string, trustCDN bool, customCDNs ...string) *model.LogEntry {
 	var raw enhancedJSONLine
 	if err := json.Unmarshal([]byte(line), &raw); err != nil {
 		return nil
@@ -164,7 +164,7 @@ func (p *Parser) parseJSONLine(line, defaultHost string, trustCDN bool) *model.L
 	if uri == "" {
 		uri = "/"
 	}
-	realIP := enricher.ExtractRealIP(raw.IP, raw.XFF, raw.CFIP, raw.RealIP, trustCDN)
+	realIP := enricher.ExtractRealIP(raw.IP, raw.XFF, raw.CFIP, raw.RealIP, trustCDN, customCDNs...)
 	return &model.LogEntry{
 		Timestamp:     tsSec,
 		TimestampMs:   tsMs,
@@ -187,7 +187,7 @@ func (p *Parser) parseJSONLine(line, defaultHost string, trustCDN bool) *model.L
 
 // parseCombinedLine parses Nginx standard combined/main formats:
 // 113.68.12.9 - - [05/Dec/2026:20:10:15 +0800] "GET /article/12 HTTP/2.0" 200 8421 "https://..." "Mozilla/5.0 ..." "xff" 0.042
-func (p *Parser) parseCombinedLine(line, defaultHost string, trustCDN bool) *model.LogEntry {
+func (p *Parser) parseCombinedLine(line, defaultHost string, trustCDN bool, customCDNs ...string) *model.LogEntry {
 	spIdx := strings.IndexByte(line, ' ')
 	if spIdx <= 0 {
 		return nil
@@ -279,7 +279,7 @@ func (p *Parser) parseCombinedLine(line, defaultHost string, trustCDN bool) *mod
 		}
 	}
 
-	realIP := enricher.ExtractRealIP(directIP, xff, "", "", trustCDN)
+	realIP := enricher.ExtractRealIP(directIP, xff, "", "", trustCDN, customCDNs...)
 	return &model.LogEntry{
 		Timestamp:     ts.Unix(),
 		TimestampMs:   ts.UnixMilli(),

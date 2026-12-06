@@ -13,26 +13,44 @@ import {
   Check,
   BellRing,
   Radar,
+  Layers,
+  AlertTriangle,
+  CheckCircle2,
 } from 'lucide-react';
 import { apiFetch, formatBytes } from '../api';
 import { SlidingTabs } from '../components/MotionPrimitives';
+import { ConfirmDiffModal, DiffItem } from '../components/Modals';
+import { CustomRulesPanel, WhitelistPanel } from '../components/DefenseRulesAndWhitelist';
 import { CHINA_PROVINCE_COORDS } from '../maps/geoCoords';
 
-type SettingTab = 'filter' | 'defense' | 'webhook' | 'smtp' | 'security';
+type SettingTab = 'filter' | 'defense' | 'baota_cdn' | 'webhook' | 'smtp' | 'security';
+
+interface PendingConfirmAction {
+  title: string;
+  description?: string;
+  diffs: DiffItem[];
+  impacts: string[];
+  confirmText?: string;
+  danger?: boolean;
+  execute: () => Promise<void>;
+}
 
 export const SettingsPage: React.FC<{
   onSettingsUpdated: () => void;
   notify: (m: string, err?: boolean) => void;
 }> = ({ onSettingsUpdated, notify }) => {
   const [tab, setTab] = useState<SettingTab>('filter');
+  const [origSettings, setOrigSettings] = useState<any>(null);
   const [settings, setSettings] = useState<any>(null);
   const [agentToken, setAgentToken] = useState('');
   const [storageInfo, setStorageInfo] = useState<any>(null);
   const [sysInfo, setSysInfo] = useState<any>(null);
+  const [baotaStatus, setBaotaStatus] = useState<any>(null);
   const [saving, setSaving] = useState(false);
   const [testingSMTP, setTestingSMTP] = useState(false);
   const [testingWebhook, setTestingWebhook] = useState(false);
   const [copiedToken, setCopiedToken] = useState(false);
+  const [copiedCDN, setCopiedCDN] = useState(false);
   const [checkingUpd, setCheckingUpd] = useState(false);
   const [applyingUpd, setApplyingUpd] = useState(false);
   const [updInfo, setUpdInfo] = useState<any>(null);
@@ -42,16 +60,20 @@ export const SettingsPage: React.FC<{
   const [urlPrefixText, setUrlPrefixText] = useState('');
   const [excludeIPText, setExcludeIPText] = useState('');
   const [whitelistText, setWhitelistText] = useState('');
+  const [customCDNText, setCustomCDNText] = useState('');
   const [smtpToText, setSmtpToText] = useState('');
 
   const [oldPassword, setOldPassword] = useState('');
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
 
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
+
   const loadAll = () => {
     apiFetch('/api/v1/settings')
       .then((res) => {
         const s = res.settings;
+        setOrigSettings(JSON.parse(JSON.stringify(s)));
         setSettings(s);
         setAgentToken(res.agent_token || '');
         setStorageInfo(res.storage || {});
@@ -62,12 +84,17 @@ export const SettingsPage: React.FC<{
         setUrlPrefixText((gf.exclude_url_prefixes || []).join(', '));
         setExcludeIPText((gf.exclude_ips || []).join(', '));
         setWhitelistText((s.whitelist_ips || []).join(', '));
+        setCustomCDNText((s.custom_cdn_blocks || []).join(', '));
         setSmtpToText((s.smtp?.to_emails || []).join(', '));
       })
       .catch((e) => notify(e.message, true));
 
     apiFetch('/api/v1/system/status')
       .then(setSysInfo)
+      .catch(() => {});
+
+    apiFetch('/api/v1/baota/status')
+      .then(setBaotaStatus)
       .catch(() => {});
   };
 
@@ -79,56 +106,365 @@ export const SettingsPage: React.FC<{
     return <div className="g-card p-12 text-center text-sm text-gmuted">正在加载全局配置...</div>;
   }
 
+  const splitList = (txt: string) =>
+    txt
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
   const buildUpdatedSettings = () => ({
     ...settings,
-    whitelist_ips: whitelistText.split(',').map((s) => s.trim()).filter(Boolean),
+    whitelist_ips: splitList(whitelistText),
+    custom_cdn_blocks: splitList(customCDNText),
     global_filter: {
       ...settings.global_filter,
-      exclude_extensions: extText.split(',').map((s) => s.trim()).filter(Boolean),
-      exclude_status_codes: statusText
-        .split(',')
-        .map((s) => parseInt(s.trim(), 10))
+      exclude_extensions: splitList(extText),
+      exclude_status_codes: splitList(statusText)
+        .map((s) => parseInt(s, 10))
         .filter((n) => !isNaN(n)),
-      exclude_url_prefixes: urlPrefixText.split(',').map((s) => s.trim()).filter(Boolean),
-      exclude_ips: excludeIPText.split(',').map((s) => s.trim()).filter(Boolean),
+      exclude_url_prefixes: splitList(urlPrefixText),
+      exclude_ips: splitList(excludeIPText),
     },
     smtp: {
       ...settings.smtp,
-      to_emails: smtpToText.split(',').map((s) => s.trim()).filter(Boolean),
+      to_emails: splitList(smtpToText),
     },
   });
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
-    try {
-      await apiFetch('/api/v1/settings', {
-        method: 'PUT',
-        body: JSON.stringify(buildUpdatedSettings()),
-      });
-      notify('全局设置已保存生效');
-      loadAll();
-      onSettingsUpdated();
-    } catch (err: any) {
-      notify(err.message, true);
-    } finally {
-      setSaving(false);
+  // Compute human-readable diffs & impact summary before applying settings (#9)
+  const computeDiffsAndImpacts = (next: any): { diffs: DiffItem[]; impacts: string[]; danger: boolean } => {
+    const prev = origSettings || {};
+    const diffs: DiffItem[] = [];
+    const impacts: string[] = [];
+    let danger = false;
+
+    const boolStr = (v: any) => (v ? '开启' : '关闭');
+    const sensMap: Record<string, string> = {
+      relaxed: '宽松防误报档',
+      balanced: '平衡推荐档',
+      strict: '高敏严格档',
+    };
+
+    const pGF = prev.global_filter || {};
+    const nGF = next.global_filter || {};
+    if (!!pGF.monitor_enabled !== !!nGF.monitor_enabled) {
+      diffs.push({ label: '全局实时日志监控', before: boolStr(pGF.monitor_enabled), after: boolStr(nGF.monitor_enabled) });
+      if (!nGF.monitor_enabled) {
+        danger = true;
+        impacts.push('关闭全局实时监控后，所有托管站点将暂停采集新产生的访问日志与安全态势。');
+      } else {
+        impacts.push('开启全局实时监控后，采集器将从各站点日志文件末尾增量跟踪新请求（不回放旧日志）。');
+      }
     }
+    if ((pGF.retention_days || 30) !== (nGF.retention_days || 30)) {
+      diffs.push({
+        label: '原始日志保留天数',
+        before: `${pGF.retention_days || 30} 天`,
+        after: `${nGF.retention_days || 30} 天`,
+      });
+      impacts.push(`超出 ${nGF.retention_days} 天的按天日志分片库将在例行巡检时自动物理回收以释放磁盘。`);
+    }
+    if ((pGF.disk_min_free_gb ?? 5) !== (nGF.disk_min_free_gb ?? 5)) {
+      diffs.push({
+        label: '磁盘最低保留空闲熔断线',
+        before: `${pGF.disk_min_free_gb ?? 5} GB`,
+        after: `${nGF.disk_min_free_gb ?? 5} GB`,
+      });
+      impacts.push('当服务器剩余磁盘低于该阈值时，面板将优先清理最老的明细日志分片防止磁盘写满。');
+    }
+    if ((pGF.auto_refresh_sec ?? 10) !== (nGF.auto_refresh_sec ?? 10)) {
+      diffs.push({
+        label: '前端看板自动刷新间隔',
+        before: `${pGF.auto_refresh_sec ?? 10} 秒`,
+        after: `${nGF.auto_refresh_sec ?? 10} 秒`,
+      });
+    }
+    if (!!prev.trusted_cdn !== !!next.trusted_cdn) {
+      diffs.push({ label: 'CDN / 反代真实 IP 提取', before: boolStr(prev.trusted_cdn), after: boolStr(next.trusted_cdn) });
+      impacts.push(
+        next.trusted_cdn
+          ? '仅当直连 IP 属于 Cloudflare / 内置可信 CDN / 自定义 CDN 网段时，按从右向左剥离规则提取真实访客 IP（防伪造 XFF）。'
+          : '关闭后将直接使用 TCP 直连对端 IP ($remote_addr) 进行统计与防御判定。'
+      );
+    }
+    if ((prev.custom_cdn_blocks || []).join(',') !== (next.custom_cdn_blocks || []).join(',')) {
+      diffs.push({
+        label: '自定义可信 CDN 网段',
+        before: `${(prev.custom_cdn_blocks || []).length} 个网段`,
+        after: `${(next.custom_cdn_blocks || []).length} 个网段`,
+      });
+      impacts.push('新增的 CDN 回源网段将被纳入可信代理剥离链，且永不会被内核防火墙误封。');
+    }
+    if (!!prev.baota_compat_mode !== !!next.baota_compat_mode) {
+      diffs.push({
+        label: '宝塔面板深度兼容模式',
+        before: boolStr(prev.baota_compat_mode),
+        after: boolStr(next.baota_compat_mode),
+      });
+      impacts.push('宝塔兼容模式会自动跳过 0.default.conf 与 phpmyadmin 内部站点，并确保防火墙仅作用于 80/443 Web 端口。');
+    }
+
+    const pSec = prev.security || {};
+    const nSec = next.security || {};
+    if (!!pSec.auto_mitigate !== !!nSec.auto_mitigate) {
+      diffs.push({
+        label: '超阈值内核防火墙自动封禁',
+        before: boolStr(pSec.auto_mitigate),
+        after: boolStr(nSec.auto_mitigate),
+      });
+      if (nSec.auto_mitigate) {
+        danger = true;
+        impacts.push(
+          '开启自动封禁后：触发 CC 突发确认或高危 WAF 阈值的外部恶意 IP 将在宿主机 80/443 端口自动拉黑（自动豁免管理员当前 IP、白名单及 CDN 节点，绝不影响 SSH 与宝塔端口）。'
+        );
+      } else {
+        impacts.push('关闭自动封禁后：所有攻击行为仅记录在安全态势与审计流水中，不再自动写入防火墙黑名单。');
+      }
+    }
+    if ((pSec.sensitivity_level || 'balanced') !== (nSec.sensitivity_level || 'balanced')) {
+      diffs.push({
+        label: '安全检测灵敏度档位',
+        before: sensMap[pSec.sensitivity_level || 'balanced'] || pSec.sensitivity_level,
+        after: sensMap[nSec.sensitivity_level || 'balanced'] || nSec.sensitivity_level,
+      });
+      impacts.push(`检测引擎将立即切换为「${sensMap[nSec.sensitivity_level] || nSec.sensitivity_level}」判定权重与突发容忍度。`);
+    }
+    if ((pSec.cc_burst_capacity || 60) !== (nSec.cc_burst_capacity || 60) || (pSec.cc_sustained_qps || 12) !== (nSec.cc_sustained_qps || 12)) {
+      diffs.push({
+        label: 'CrowdSec 令牌桶突发容量 / 持续速率',
+        before: `容量 ${pSec.cc_burst_capacity || 60} / ${pSec.cc_sustained_qps || 12} QPS`,
+        after: `容量 ${nSec.cc_burst_capacity || 60} / ${nSec.cc_sustained_qps || 12} QPS`,
+      });
+      impacts.push('调整令牌桶参数将改变单 IP 并发打开页面时的瞬时突发容忍度与持续洪泛识别灵敏度。');
+    }
+    if ((pSec.waf_score_threshold || 5) !== (nSec.waf_score_threshold || 5)) {
+      diffs.push({
+        label: 'OWASP CRS 异常累积告警分值',
+        before: `${pSec.waf_score_threshold || 5} 分`,
+        after: `${nSec.waf_score_threshold || 5} 分`,
+      });
+      impacts.push('仅当单次请求命中的多维攻击特征总分 ≥ 该分值时才会判定为有效 Web 攻击，避免单一弱特征误报。');
+    }
+    if (!!pSec.enable_cms_exclusions !== !!nSec.enable_cms_exclusions) {
+      diffs.push({
+        label: '常见建站程序后台防误报规则',
+        before: boolStr(pSec.enable_cms_exclusions),
+        after: boolStr(nSec.enable_cms_exclusions),
+      });
+      impacts.push('该选项控制是否对 WordPress / Halo / Typecho / phpMyAdmin 后台正常富文本保存动作降低误报权重。');
+    }
+
+    if ((prev.port || 9098) !== (next.port || 9098)) {
+      danger = true;
+      diffs.push({ label: '面板 Web 监听端口', before: String(prev.port || 9098), after: String(next.port || 9098) });
+      impacts.push(`监听端口修改保存后，需在服务器执行 systemctl restart trace-panel 重启服务并在安全组放行 ${next.port} 端口。`);
+    }
+    if ((prev.security_entrance || '') !== (next.security_entrance || '')) {
+      danger = true;
+      diffs.push({
+        label: '面板安全入口路径',
+        before: prev.security_entrance || '未开启',
+        after: next.security_entrance || '未开启',
+      });
+      impacts.push('修改安全入口路径后，未携带有效会话的新浏览器必须通过新入口路径访问面板。');
+    }
+    if ((prev.whitelist_ips || []).join(',') !== (next.whitelist_ips || []).join(',')) {
+      diffs.push({
+        label: '全局防误封 IP 白名单列表',
+        before: `${(prev.whitelist_ips || []).length} 项`,
+        after: `${(next.whitelist_ips || []).length} 项`,
+      });
+      impacts.push('白名单变更将立即热同步至安全检测引擎与内核防火墙豁免集合。');
+    }
+
+    const pWh = prev.webhook || {};
+    const nWh = next.webhook || {};
+    if (JSON.stringify(pWh) !== JSON.stringify(nWh)) {
+      diffs.push({
+        label: 'Webhook 机器人实时告警配置',
+        before: boolStr(pWh.enabled),
+        after: boolStr(nWh.enabled),
+      });
+      impacts.push('告警推送渠道与触发事件开关将在保存后立即生效。');
+    }
+
+    const pSmtp = prev.smtp || {};
+    const nSmtp = next.smtp || {};
+    if (JSON.stringify(pSmtp) !== JSON.stringify(nSmtp)) {
+      diffs.push({
+        label: 'SMTP 定时邮件报表配置',
+        before: pSmtp.host ? `${boolStr(pSmtp.enabled)} (${pSmtp.host})` : '未配置',
+        after: nSmtp.host ? `${boolStr(nSmtp.enabled)} (${nSmtp.host})` : '未配置',
+      });
+      impacts.push('邮件服务器与周报/月报投递计划将按最新配置执行。');
+    }
+
+    if (diffs.length === 0) {
+      diffs.push({ label: '全局运行时策略', before: '当前配置', after: '重新热加载并固化至数据库' });
+    }
+    if (impacts.length === 0) {
+      impacts.push('变更将在保存后热更新至内存采集器与分析引擎，无需重启 Nginx，不影响现有业务网站访问。');
+    }
+
+    return { diffs, impacts, danger };
   };
 
-  const handleSyncToAllSites = async () => {
-    if (!confirm('确认保存当前全局过滤规则，并一键覆盖同步到所有监控站点吗？')) return;
-    try {
-      await apiFetch('/api/v1/settings', {
-        method: 'PUT',
-        body: JSON.stringify(buildUpdatedSettings()),
-      });
-      await apiFetch('/api/v1/sites/sync-filter', { method: 'POST' });
-      notify('全局过滤规则已保存并同步至所有监控站点');
-      onSettingsUpdated();
-    } catch (err: any) {
-      notify(err.message, true);
+  const requestSaveConfirmation = (e: React.FormEvent) => {
+    e.preventDefault();
+    const updated = buildUpdatedSettings();
+    const { diffs, impacts, danger } = computeDiffsAndImpacts(updated);
+    setPendingConfirm({
+      title: '确认保存并应用设置变更？',
+      description: '请核对以下即将修改的配置项及其对监控采集、防火墙或访问方式产生的具体影响：',
+      diffs,
+      impacts,
+      confirmText: '确认无误，立即保存',
+      danger,
+      execute: async () => {
+        setSaving(true);
+        try {
+          await apiFetch('/api/v1/settings', {
+            method: 'PUT',
+            body: JSON.stringify(updated),
+          });
+          notify('全局设置已确认保存并热加载生效');
+          setPendingConfirm(null);
+          loadAll();
+          onSettingsUpdated();
+        } catch (err: any) {
+          notify(err.message, true);
+        } finally {
+          setSaving(false);
+        }
+      },
+    });
+  };
+
+  const handleSyncToAllSites = () => {
+    const updated = buildUpdatedSettings();
+    setPendingConfirm({
+      title: '确认覆盖同步过滤规则至全部网站？',
+      diffs: [
+        {
+          label: '同步范围',
+          before: '各站点独立过滤配置',
+          after: '统一覆盖为当前全局过滤规则',
+        },
+      ],
+      impacts: [
+        '当前全局静态扩展名排除、状态码排除、URL 前缀排除与 POST 原文采集策略将批量应用至所有已纳管网站。',
+        '各站点原有的历史统计数据不会丢失，新产生的日志将按统一规则统计。',
+      ],
+      confirmText: '确认保存并全量同步',
+      execute: async () => {
+        setSaving(true);
+        try {
+          await apiFetch('/api/v1/settings', {
+            method: 'PUT',
+            body: JSON.stringify(updated),
+          });
+          await apiFetch('/api/v1/sites/sync-filter', { method: 'POST' });
+          notify('全局过滤规则已保存并同步至所有监控站点');
+          setPendingConfirm(null);
+          loadAll();
+          onSettingsUpdated();
+        } catch (err: any) {
+          notify(err.message, true);
+        } finally {
+          setSaving(false);
+        }
+      },
+    });
+  };
+
+  const handleToggleBaotaCDNRealIP = (enable: boolean) => {
+    const confPath = baotaStatus?.env?.cdn_realip_conf_path || '/www/server/panel/vhost/nginx/00_trace_cdn_realip.conf';
+    setPendingConfirm({
+      title: enable ? '确认向宝塔 Nginx 注入 CDN 真实 IP 透传配置？' : '确认移除 Trace 生成的 CDN 真实 IP 配置？',
+      diffs: [
+        {
+          label: '独立配置文件',
+          before: enable ? '未启用' : confPath,
+          after: enable ? `写入 ${confPath}` : '安全移除并重载 Nginx',
+        },
+      ],
+      impacts: enable
+        ? [
+            '仅在 /www/server/panel/vhost/nginx/ 下创建独立的 00_trace_cdn_realip.conf，绝不改动您任何现有站点的 .conf 文件。',
+            '自动配置 Cloudflare 官方 IPv4/IPv6 网段与您的自定义 CDN 网段 set_real_ip_from，使 Nginx 与宝塔日志直接记录真实访客 IP。',
+            '内置安全保护：写入后自动执行 nginx -t 语法预检；若预检未通过将自动回滚删除该文件，确保 Nginx 100% 不会报错停机。',
+          ]
+        : [
+            `将删除独立文件 ${confPath} 并执行 nginx -t && nginx -s reload 平滑重载。`,
+            '移除后，若您的站点套有 CDN 且未在别处配置 real_ip，Nginx 访问日志将恢复记录 CDN 边缘节点 IP（但 Trace 自身仍可通过 XFF/CF 头解析真实 IP）。',
+          ],
+      confirmText: enable ? '确认注入并平滑重载' : '确认移除配置',
+      danger: !enable,
+      execute: async () => {
+        setSaving(true);
+        try {
+          // Save custom CDN blocks first so snippet includes latest blocks
+          await apiFetch('/api/v1/settings', {
+            method: 'PUT',
+            body: JSON.stringify(buildUpdatedSettings()),
+          });
+          await apiFetch('/api/v1/baota/cdn-realip', {
+            method: 'POST',
+            body: JSON.stringify({ enable }),
+          });
+          notify(enable ? '已成功启用宝塔 Nginx CDN 真实 IP 透传并完成平滑重载' : '已安全移除宝塔 CDN real_ip 独立配置');
+          setPendingConfirm(null);
+          loadAll();
+        } catch (err: any) {
+          notify(err.message, true);
+        } finally {
+          setSaving(false);
+        }
+      },
+    });
+  };
+
+  const handlePasswordChange = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (newPassword.length < 6) {
+      notify('新密码长度至少需要 6 位', true);
+      return;
     }
+    setPendingConfirm({
+      title: '确认修改管理员登录账号与密码？',
+      diffs: [
+        { label: '管理员用户名', before: settings.admin_user || 'admin', after: newUsername.trim() },
+        { label: '管理员登录密码', before: '********', after: '更新为新密码' },
+      ],
+      impacts: [
+        '修改生效后，使用旧密码的登录请求将被立即拒绝。',
+        '请务必妥善牢记新密码；若遗忘可在服务器终端通过环境变量重置。',
+      ],
+      confirmText: '确认更新账号密码',
+      danger: true,
+      execute: async () => {
+        setSaving(true);
+        try {
+          await apiFetch('/api/v1/auth/password', {
+            method: 'POST',
+            body: JSON.stringify({
+              old_password: oldPassword,
+              new_username: newUsername.trim(),
+              new_password: newPassword,
+            }),
+          });
+          notify('管理员账号密码已更新');
+          setOldPassword('');
+          setNewPassword('');
+          setPendingConfirm(null);
+          loadAll();
+        } catch (err: any) {
+          notify(err.message, true);
+        } finally {
+          setSaving(false);
+        }
+      },
+    });
   };
 
   const handleCleanupShards = async () => {
@@ -144,14 +480,26 @@ export const SettingsPage: React.FC<{
   };
 
   const handleClearDemo = async () => {
-    if (!confirm('确认一键清除所有体验/演示站点数据吗？')) return;
-    try {
-      const res = await apiFetch<{ removed: number }>('/api/v1/demo/clear', { method: 'DELETE' });
-      notify(`已清除 ${res.removed} 个演示站点`);
-      onSettingsUpdated();
-    } catch (err: any) {
-      notify(err.message, true);
-    }
+    setPendingConfirm({
+      title: '确认清除所有演示站点数据？',
+      diffs: [{ label: '演示站点数据', before: '保留中', after: '清理移除' }],
+      impacts: ['仅移除标记为演示/体验用途的虚拟站点，不会删除任何真实 Nginx / 宝塔托管站点。'],
+      confirmText: '确认清除',
+      danger: true,
+      execute: async () => {
+        setSaving(true);
+        try {
+          const res = await apiFetch<{ removed: number }>('/api/v1/demo/clear', { method: 'DELETE' });
+          notify(`已清除 ${res.removed} 个演示站点`);
+          setPendingConfirm(null);
+          onSettingsUpdated();
+        } catch (err: any) {
+          notify(err.message, true);
+        } finally {
+          setSaving(false);
+        }
+      },
+    });
   };
 
   const handleTestSMTP = async () => {
@@ -187,7 +535,6 @@ export const SettingsPage: React.FC<{
   const handleCheckUpdate = async () => {
     setCheckingUpd(true);
     try {
-      await apiFetch('/api/v1/settings', { method: 'PUT', body: JSON.stringify(buildUpdatedSettings()) });
       const info = await apiFetch('/api/v1/system/update/check');
       setUpdInfo(info);
       notify(info.has_update ? `发现新版本 ${info.latest_version}` : `当前已是最新版本 (${info.current_version})`);
@@ -198,36 +545,50 @@ export const SettingsPage: React.FC<{
     }
   };
 
-  const handleApplyUpdate = async () => {
-    if (!confirm(`确认将 Trace 平滑升级至 ${updInfo?.latest_version || '最新版本'} 并自动重启服务吗？（历史数据 100% 保留）`)) return;
-    setApplyingUpd(true);
-    try {
-      const res = await apiFetch<{ message: string }>('/api/v1/system/update/apply', { method: 'POST' });
-      notify(res.message || '更新成功，服务正在重启，请 5 秒后刷新页面');
-    } catch (err: any) {
-      notify(err.message, true);
-    } finally {
-      setApplyingUpd(false);
-    }
+  const handleApplyUpdate = () => {
+    setPendingConfirm({
+      title: `确认平滑升级至 ${updInfo?.latest_version || '最新版本'}？`,
+      diffs: [
+        {
+          label: 'Trace 核心二进制版本',
+          before: updInfo?.current_version || sysInfo?.version || '2.1.0',
+          after: updInfo?.latest_version || '最新发行版',
+        },
+      ],
+      impacts: [
+        '升级过程采用原子替换二进制并由 systemd 自动重启，预计耗时 3~5 秒。',
+        '所有 SQLite 统计数据、自定义防御规则、白名单与设置 100% 完整保留。',
+      ],
+      confirmText: '确认在线升级',
+      execute: async () => {
+        setApplyingUpd(true);
+        try {
+          const res = await apiFetch<{ message: string }>('/api/v1/system/update/apply', { method: 'POST' });
+          notify(res.message || '更新成功，服务正在重启，请 5 秒后刷新页面');
+          setPendingConfirm(null);
+        } catch (err: any) {
+          notify(err.message, true);
+        } finally {
+          setApplyingUpd(false);
+        }
+      },
+    });
   };
 
-  const handlePasswordChange = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      await apiFetch('/api/v1/auth/password', {
-        method: 'POST',
-        body: JSON.stringify({
-          old_password: oldPassword,
-          new_username: newUsername,
-          new_password: newPassword,
-        }),
-      });
-      notify('管理员账号密码已更新，请重新登录');
-      setOldPassword('');
-      setNewPassword('');
-    } catch (err: any) {
-      notify(err.message, true);
-    }
+  const applySensitivityPreset = (lvl: 'relaxed' | 'balanced' | 'strict') => {
+    const presets = {
+      relaxed: { cc_burst_capacity: 100, cc_sustained_qps: 20, cc_threshold_reqs: 220, waf_score_threshold: 8 },
+      balanced: { cc_burst_capacity: 60, cc_sustained_qps: 12, cc_threshold_reqs: 120, waf_score_threshold: 5 },
+      strict: { cc_burst_capacity: 35, cc_sustained_qps: 7, cc_threshold_reqs: 75, waf_score_threshold: 4 },
+    };
+    setSettings({
+      ...settings,
+      security: {
+        ...(settings.security || {}),
+        sensitivity_level: lvl,
+        ...presets[lvl],
+      },
+    });
   };
 
   const gf = settings.global_filter || {};
@@ -235,6 +596,7 @@ export const SettingsPage: React.FC<{
   const sec = settings.security || {};
   const wh = settings.webhook || {};
   const upd = settings.update || { repo: 'TraceTL/Trace-SUR', token: '', proxy: '' };
+  const btEnv = baotaStatus?.env || {};
 
   const regionChoices = [...Object.keys(CHINA_PROVINCE_COORDS), '新加坡', '美国', '日本', '德国'];
 
@@ -260,7 +622,16 @@ export const SettingsPage: React.FC<{
               label: (
                 <>
                   <Radar className="w-3.5 h-3.5" />
-                  CC/DDoS 与主动防御策略
+                  CC/DDoS 与自定义防御规则
+                </>
+              ),
+            },
+            {
+              key: 'baota_cdn',
+              label: (
+                <>
+                  <Layers className="w-3.5 h-3.5" />
+                  宝塔兼容与 CDN 真实 IP
                 </>
               ),
             },
@@ -287,7 +658,7 @@ export const SettingsPage: React.FC<{
               label: (
                 <>
                   <Shield className="w-3.5 h-3.5" />
-                  面板安全与多节点预留
+                  面板安全、白名单与更新
                 </>
               ),
             },
@@ -295,8 +666,9 @@ export const SettingsPage: React.FC<{
         />
       </div>
 
+      {/* TAB 1: Filter & Storage */}
       {tab === 'filter' && (
-        <form onSubmit={handleSave} className="space-y-5 text-xs">
+        <form onSubmit={requestSaveConfirmation} className="space-y-5 text-xs">
           <div className="g-card p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gdivider pb-3">
               <div className="flex items-center gap-2">
@@ -432,7 +804,7 @@ export const SettingsPage: React.FC<{
                   onChange={(e) => setSettings({ ...settings, trusted_cdn: e.target.checked })}
                   className="rounded text-gblue"
                 />
-                <span>开启 CDN / 反代真实客户端 IP 提取</span>
+                <span>开启可信 CDN 真实客户端 IP 提取（防伪造 XFF）</span>
               </label>
 
               <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
@@ -514,169 +886,420 @@ export const SettingsPage: React.FC<{
               </button>
               <button type="submit" disabled={saving} className="g-btn-primary">
                 <Save className="w-4 h-4" />
-                {saving ? '保存中...' : '保存全局配置'}
+                保存全局配置
               </button>
             </div>
           </div>
         </form>
       )}
 
+      {/* TAB 2: CrowdSec + OWASP CRS Anti-False-Positive Defense + Custom Rule Builder (#3, #5) */}
       {tab === 'defense' && (
-        <form onSubmit={handleSave} className="g-card p-6 space-y-5 text-xs max-w-4xl">
-          <h3 className="text-sm font-semibold text-gtext border-b border-gdivider pb-3">
-            全栈 CC / DDoS 监测、被动 WAF 审计与自动防火墙封禁策略
-          </h3>
+        <div className="space-y-5">
+          <form onSubmit={requestSaveConfirmation} className="g-card p-6 space-y-5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gdivider pb-3">
+              <div>
+                <h3 className="text-sm font-semibold text-gtext">
+                  CrowdSec 令牌桶 + OWASP CRS 累积评分防误判引擎策略
+                </h3>
+                <p className="text-gmuted mt-0.5">
+                  已内置静态后缀免计入、搜索引擎真蜘蛛豁免与异常行为二次确认，彻底解决正常访客并发加载页面误判 CC 的问题
+                </p>
+              </div>
 
-          <div className="flex flex-wrap gap-6">
-            <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
-              <input
-                type="checkbox"
-                checked={!!sec.enable_cc_detect}
-                onChange={(e) => setSettings({ ...settings, security: { ...sec, enable_cc_detect: e.target.checked } })}
-                className="rounded text-gblue"
-              />
-              <span>开启 7 层 CC 高频洪泛实时检测</span>
-            </label>
-            <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
-              <input
-                type="checkbox"
-                checked={!!sec.enable_waf_detect}
-                onChange={(e) => setSettings({ ...settings, security: { ...sec, enable_waf_detect: e.target.checked } })}
-                className="rounded text-gblue"
-              />
-              <span>开启被动 WAF 漏洞扫描审计 (SQLi / XSS / RCE / LFI / 扫描器)</span>
-            </label>
-            <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
-              <input
-                type="checkbox"
-                checked={!!sec.enable_ssh_guard}
-                onChange={(e) => setSettings({ ...settings, security: { ...sec, enable_ssh_guard: e.target.checked } })}
-                className="rounded text-gblue"
-              />
-              <span>开启宿主机 SSH 登录暴力破解监听</span>
-            </label>
-            <label className="inline-flex items-center gap-2 font-semibold text-gblue cursor-pointer">
-              <input
-                type="checkbox"
-                checked={!!sec.auto_mitigate}
-                onChange={(e) => setSettings({ ...settings, security: { ...sec, auto_mitigate: e.target.checked } })}
-                className="rounded text-gblue"
-              />
-              <span>⚡ 超阈值自动通过内核防火墙 (trace_drop) 封禁攻击源 IP</span>
-            </label>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div>
-              <label className="block text-gmuted mb-1">CC 滑动统计时间窗 (秒)</label>
-              <input
-                type="number"
-                min={5}
-                max={120}
-                value={sec.cc_window_sec || 10}
-                onChange={(e) => setSettings({ ...settings, security: { ...sec, cc_window_sec: Number(e.target.value) } })}
-                className="g-input font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-gmuted mb-1">单 IP 窗口内触发 CC 阈值 (请求次数)</label>
-              <input
-                type="number"
-                min={20}
-                value={sec.cc_threshold_reqs || 120}
-                onChange={(e) =>
-                  setSettings({ ...settings, security: { ...sec, cc_threshold_reqs: Number(e.target.value) } })
-                }
-                className="g-input font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-gmuted mb-1">TCP SYN_RECV 半连接洪泛告警阈值</label>
-              <input
-                type="number"
-                min={32}
-                value={sec.syn_flood_threshold || 128}
-                onChange={(e) =>
-                  setSettings({ ...settings, security: { ...sec, syn_flood_threshold: Number(e.target.value) } })
-                }
-                className="g-input font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-gmuted mb-1">自动防御默认封禁冷却时长 (秒，0=永久)</label>
-              <input
-                type="number"
-                min={0}
-                value={sec.auto_ban_duration_sec ?? 3600}
-                onChange={(e) =>
-                  setSettings({ ...settings, security: { ...sec, auto_ban_duration_sec: Number(e.target.value) } })
-                }
-                className="g-input font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-gmuted mb-1">5 分钟内高危 WAF 命中自动封禁次数</label>
-              <input
-                type="number"
-                min={1}
-                value={sec.waf_auto_ban_hits || 5}
-                onChange={(e) =>
-                  setSettings({ ...settings, security: { ...sec, waf_auto_ban_hits: Number(e.target.value) } })
-                }
-                className="g-input font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-gmuted mb-1">5 分钟内 SSH 密码失败自动封禁次数</label>
-              <input
-                type="number"
-                min={2}
-                value={sec.ssh_max_fails || 5}
-                onChange={(e) =>
-                  setSettings({ ...settings, security: { ...sec, ssh_max_fails: Number(e.target.value) } })
-                }
-                className="g-input font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-gmuted mb-1">SSL 证书到期提前预警天数</label>
-              <input
-                type="number"
-                min={1}
-                value={sec.ssl_warn_days || 14}
-                onChange={(e) =>
-                  setSettings({ ...settings, security: { ...sec, ssl_warn_days: Number(e.target.value) } })
-                }
-                className="g-input font-mono"
-              />
-            </div>
-            <div className="md:col-span-2">
-              <label className="block text-gmuted mb-1">攻击态势图本机服务器所在坐标区域（决定飞线汇聚终点）</label>
-              <select
-                value={sec.defended_region || '北京'}
-                onChange={(e) => setSettings({ ...settings, security: { ...sec, defended_region: e.target.value } })}
-                className="g-input"
-              >
-                {regionChoices.map((r) => (
-                  <option key={r} value={r}>
-                    {r}
-                  </option>
+              {/* 3-Level Sensitivity Switch */}
+              <div className="flex items-center gap-1.5 bg-gsurface p-1 rounded-full border border-gdivider">
+                {[
+                  { k: 'relaxed', l: '🟢 宽松防误报' },
+                  { k: 'balanced', l: '🔵 平衡推荐' },
+                  { k: 'strict', l: '🔴 高敏严格' },
+                ].map((opt) => (
+                  <button
+                    type="button"
+                    key={opt.k}
+                    onClick={() => applySensitivityPreset(opt.k as any)}
+                    className={`px-3 py-1 rounded-full text-xs font-medium transition ${
+                      (sec.sensitivity_level || 'balanced') === opt.k
+                        ? 'bg-white shadow-sm text-gblue font-semibold'
+                        : 'text-gmuted hover:text-gtext'
+                    }`}
+                  >
+                    {opt.l}
+                  </button>
                 ))}
-              </select>
+              </div>
             </div>
-          </div>
 
-          <div className="pt-2 flex justify-end">
-            <button type="submit" disabled={saving} className="g-btn-primary">
-              <Save className="w-4 h-4" />
-              保存防御与态势策略
-            </button>
-          </div>
-        </form>
+            <div className="flex flex-wrap gap-6">
+              <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={!!sec.enable_cc_detect}
+                  onChange={(e) => setSettings({ ...settings, security: { ...sec, enable_cc_detect: e.target.checked } })}
+                  className="rounded text-gblue"
+                />
+                <span>开启 7 层 CrowdSec 双速令牌桶 CC 检测</span>
+              </label>
+              <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={!!sec.enable_waf_detect}
+                  onChange={(e) => setSettings({ ...settings, security: { ...sec, enable_waf_detect: e.target.checked } })}
+                  className="rounded text-gblue"
+                />
+                <span>开启 OWASP CRS 异常评分被动 WAF 审计</span>
+              </label>
+              <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sec.enable_cms_exclusions !== false}
+                  onChange={(e) =>
+                    setSettings({ ...settings, security: { ...sec, enable_cms_exclusions: e.target.checked } })
+                  }
+                  className="rounded text-gblue"
+                />
+                <span>开启 WordPress / Halo / Typecho / phpMyAdmin 后台防误报白名单</span>
+              </label>
+              <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={!!sec.enable_ssh_guard}
+                  onChange={(e) => setSettings({ ...settings, security: { ...sec, enable_ssh_guard: e.target.checked } })}
+                  className="rounded text-gblue"
+                />
+                <span>开启宿主机 SSH 暴力破解监听</span>
+              </label>
+              <label className="inline-flex items-center gap-2 font-semibold text-gblue cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={!!sec.auto_mitigate}
+                  onChange={(e) => setSettings({ ...settings, security: { ...sec, auto_mitigate: e.target.checked } })}
+                  className="rounded text-gblue"
+                />
+                <span>⚡ 超阈值自动通过内核防火墙封禁攻击源 IP（仅限 80/443 端口）</span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+              <div>
+                <label className="block text-gmuted mb-1">令牌桶瞬时突发容量 (Burst)</label>
+                <input
+                  type="number"
+                  min={15}
+                  value={sec.cc_burst_capacity || 60}
+                  onChange={(e) =>
+                    setSettings({ ...settings, security: { ...sec, cc_burst_capacity: Number(e.target.value) } })
+                  }
+                  className="g-input font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-gmuted mb-1">令牌桶允许持续速率 (QPS/IP)</label>
+                <input
+                  type="number"
+                  min={2}
+                  step="0.5"
+                  value={sec.cc_sustained_qps || 12}
+                  onChange={(e) =>
+                    setSettings({ ...settings, security: { ...sec, cc_sustained_qps: Number(e.target.value) } })
+                  }
+                  className="g-input font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-gmuted mb-1">CC 统计窗 (秒) / 兜底硬阈值</label>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="number"
+                    min={5}
+                    max={120}
+                    value={sec.cc_window_sec || 10}
+                    onChange={(e) =>
+                      setSettings({ ...settings, security: { ...sec, cc_window_sec: Number(e.target.value) } })
+                    }
+                    className="g-input font-mono"
+                  />
+                  <input
+                    type="number"
+                    min={20}
+                    value={sec.cc_threshold_reqs || 120}
+                    onChange={(e) =>
+                      setSettings({ ...settings, security: { ...sec, cc_threshold_reqs: Number(e.target.value) } })
+                    }
+                    className="g-input font-mono"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-gmuted mb-1">OWASP WAF 触发告警总分阈值</label>
+                <input
+                  type="number"
+                  min={3}
+                  max={25}
+                  value={sec.waf_score_threshold || 5}
+                  onChange={(e) =>
+                    setSettings({ ...settings, security: { ...sec, waf_score_threshold: Number(e.target.value) } })
+                  }
+                  className="g-input font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-gmuted mb-1">TCP SYN_RECV 半连接告警阈值</label>
+                <input
+                  type="number"
+                  min={32}
+                  value={sec.syn_flood_threshold || 128}
+                  onChange={(e) =>
+                    setSettings({ ...settings, security: { ...sec, syn_flood_threshold: Number(e.target.value) } })
+                  }
+                  className="g-input font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-gmuted mb-1">自动封禁冷却时长 (秒，0=永久)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={sec.auto_ban_duration_sec ?? 3600}
+                  onChange={(e) =>
+                    setSettings({ ...settings, security: { ...sec, auto_ban_duration_sec: Number(e.target.value) } })
+                  }
+                  className="g-input font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-gmuted mb-1">5 分钟高危 WAF 自动封禁次数</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={sec.waf_auto_ban_hits || 5}
+                  onChange={(e) =>
+                    setSettings({ ...settings, security: { ...sec, waf_auto_ban_hits: Number(e.target.value) } })
+                  }
+                  className="g-input font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-gmuted mb-1">5 分钟 SSH 失败自动封禁次数</label>
+                <input
+                  type="number"
+                  min={2}
+                  value={sec.ssh_max_fails || 5}
+                  onChange={(e) =>
+                    setSettings({ ...settings, security: { ...sec, ssh_max_fails: Number(e.target.value) } })
+                  }
+                  className="g-input font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-gmuted mb-1">SSL 证书到期预警天数</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={sec.ssl_warn_days || 14}
+                  onChange={(e) =>
+                    setSettings({ ...settings, security: { ...sec, ssl_warn_days: Number(e.target.value) } })
+                  }
+                  className="g-input font-mono"
+                />
+              </div>
+              <div className="md:col-span-3">
+                <label className="block text-gmuted mb-1">攻击态势图本机服务器所在坐标区域（决定飞线汇聚终点）</label>
+                <select
+                  value={sec.defended_region || '北京'}
+                  onChange={(e) => setSettings({ ...settings, security: { ...sec, defended_region: e.target.value } })}
+                  className="g-input"
+                >
+                  {regionChoices.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="pt-2 flex justify-end">
+              <button type="submit" disabled={saving} className="g-btn-primary">
+                <Save className="w-4 h-4" />
+                保存内置防御引擎策略
+              </button>
+            </div>
+          </form>
+
+          {/* Directly Embedded Visual Custom Defense Rules Builder (#5) */}
+          <CustomRulesPanel notify={notify} />
+        </div>
       )}
 
+      {/* TAB 3: Baota Compatibility & CDN Real-IP Accuracy (#4, #7) */}
+      {tab === 'baota_cdn' && (
+        <div className="space-y-5 text-xs">
+          {btEnv.direct_cdn_hits > 0 && !btEnv.cdn_realip_active && (
+            <div className="p-4 rounded-2xl bg-gyellow-tint/70 border border-gyellow/40 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-[#B06000] shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-semibold text-gtext text-sm">
+                    检测到您的网站套用了 CDN，但宿主机 Nginx 尚未配置 real_ip 透传（已捕获 {btEnv.direct_cdn_hits} 次 CDN 节点直连日志）
+                  </div>
+                  <div className="text-gmuted mt-0.5">
+                    Trace 已自动保护所有已知 CDN 边缘节点永不被防火墙误封！建议开启下方「宝塔 CDN real_ip 独立配置」，让 Nginx 底层日志也直接记录真实访客 IP。
+                  </div>
+                </div>
+              </div>
+              {btEnv.detected && (
+                <button
+                  type="button"
+                  onClick={() => handleToggleBaotaCDNRealIP(true)}
+                  className="g-btn-primary shrink-0"
+                >
+                  一键为宝塔开启 CDN 真实 IP 透传
+                </button>
+              )}
+            </div>
+          )}
+
+          <form onSubmit={requestSaveConfirmation} className="g-card p-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gdivider pb-3">
+              <div>
+                <h3 className="text-sm font-semibold text-gtext">宝塔面板 (bt.cn) 零冲突共生与 CDN 真实 IP 溯源配置</h3>
+                <p className="text-gmuted mt-0.5">
+                  自动检测服务器宝塔环境，隔离面板端口与 SSH 端口，支持 Cloudflare / 国内外公有云 CDN 从右向左可信剥离真实访客 IP
+                </p>
+              </div>
+              <span
+                className={`px-3 py-1 rounded-full font-semibold ${
+                  btEnv.detected ? 'bg-ggreen-tint text-ggreen' : 'bg-gsurface text-gmuted'
+                }`}
+              >
+                {btEnv.detected ? `✓ 已检测到宝塔面板 (端口 ${btEnv.panel_port || '-'})` : '未检测到 /www/server/panel'}
+              </span>
+            </div>
+
+            {btEnv.detected && (
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 bg-gsurface p-4 rounded-xl border border-gdivider">
+                <div>
+                  <div className="text-gmuted">宝塔面板端口 (自动避让)</div>
+                  <div className="font-mono font-semibold text-gtext mt-0.5">{btEnv.panel_port || '-'}</div>
+                </div>
+                <div>
+                  <div className="text-gmuted">SSH 远程端口 (永不封禁)</div>
+                  <div className="font-mono font-semibold text-gtext mt-0.5">{btEnv.ssh_port || 22}</div>
+                </div>
+                <div>
+                  <div className="text-gmuted">宝塔站点配置目录</div>
+                  <div className="font-mono text-gtext mt-0.5 truncate">{btEnv.vhost_dir}</div>
+                </div>
+                <div>
+                  <div className="text-gmuted">CDN real_ip 独立文件状态</div>
+                  <div className={`font-semibold mt-0.5 ${btEnv.cdn_realip_active ? 'text-ggreen' : 'text-gmuted'}`}>
+                    {btEnv.cdn_realip_active ? '✓ 已激活透传' : '未注入'}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-6">
+              <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={!!settings.baota_compat_mode}
+                  onChange={(e) => setSettings({ ...settings, baota_compat_mode: e.target.checked })}
+                  className="rounded text-ggreen"
+                />
+                <span>启用宝塔面板深度兼容模式（自动过滤 0.default / phpmyadmin 内部站点，0 历史日志回放）</span>
+              </label>
+
+              <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={!!settings.trusted_cdn}
+                  onChange={(e) => setSettings({ ...settings, trusted_cdn: e.target.checked })}
+                  className="rounded text-gblue"
+                />
+                <span>启用可信 CDN 右起逐跳剥离提取真实客户端 IP（防止攻击者伪造 X-Forwarded-For 绕过封禁）</span>
+              </label>
+            </div>
+
+            <div>
+              <label className="block text-gmuted mb-1">
+                自定义补充 CDN 回源 IP / CIDR 网段（已内置 Cloudflare 全量 IPv4/IPv6 与常见云厂商网段；如有自建反代、腾讯云 EO、阿里云全站加速回源段可在此补充，逗号或换行分隔）
+              </label>
+              <textarea
+                rows={3}
+                value={customCDNText}
+                onChange={(e) => setCustomCDNText(e.target.value)}
+                placeholder="例如：119.29.0.0/16, 203.0.113.0/24"
+                className="g-input font-mono"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+              {btEnv.detected ? (
+                <div className="flex items-center gap-2">
+                  {btEnv.cdn_realip_active ? (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleBaotaCDNRealIP(false)}
+                      className="g-btn-secondary !border-gred/40 !text-gred"
+                    >
+                      移除宝塔 Nginx CDN real_ip 独立配置
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleBaotaCDNRealIP(true)}
+                      className="g-btn-secondary !border-ggreen/40 !text-ggreen hover:!bg-ggreen-tint"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      一键向宝塔 Nginx 注入 CDN real_ip 配置 (nginx -t 安全预检)
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="text-gmuted">非宝塔环境可复制下方配置片段放入 Nginx http 块中使用</div>
+              )}
+
+              <button type="submit" disabled={saving} className="g-btn-primary">
+                <Save className="w-4 h-4" />
+                保存宝塔与 CDN 配置
+              </button>
+            </div>
+          </form>
+
+          {baotaStatus?.snippet && (
+            <div className="g-card p-6 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-gtext">
+                  标准 Nginx <code className="font-mono">ngx_http_realip_module</code> 配置参考预览（独立文件零侵入）
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(baotaStatus.snippet);
+                    setCopiedCDN(true);
+                    setTimeout(() => setCopiedCDN(false), 1800);
+                  }}
+                  className="inline-flex items-center gap-1 text-gblue hover:underline"
+                >
+                  {copiedCDN ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedCDN ? '已复制片段' : '复制配置片段'}
+                </button>
+              </div>
+              <pre className="bg-[#202124] text-[#E8EAED] rounded-xl p-4 font-mono text-[11px] overflow-x-auto max-h-60">
+                {baotaStatus.snippet}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4: Webhook */}
       {tab === 'webhook' && (
-        <form onSubmit={handleSave} className="g-card p-6 space-y-5 text-xs max-w-4xl">
+        <form onSubmit={requestSaveConfirmation} className="g-card p-6 space-y-5 text-xs max-w-4xl">
           <div className="border-b border-gdivider pb-3">
             <h3 className="text-sm font-semibold text-gtext">
               多平台实时安全与故障告警机器人 (Telegram / 企业微信 / 钉钉 / 飞书)
@@ -846,8 +1469,9 @@ export const SettingsPage: React.FC<{
         </form>
       )}
 
+      {/* TAB 5: SMTP */}
       {tab === 'smtp' && (
-        <form onSubmit={handleSave} className="g-card p-6 space-y-4 text-xs max-w-3xl">
+        <form onSubmit={requestSaveConfirmation} className="g-card p-6 space-y-4 text-xs max-w-3xl">
           <h3 className="text-sm font-semibold text-gtext border-b border-gdivider pb-3">
             定时数据周报 / 月报邮件推送配置 (SMTP)
           </h3>
@@ -961,170 +1585,208 @@ export const SettingsPage: React.FC<{
         </form>
       )}
 
+      {/* TAB 6: Panel Security, Whitelist Center & Self-Update */}
       {tab === 'security' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
-          <form onSubmit={handleSave} className="g-card p-6 space-y-4">
-            <h3 className="text-sm font-semibold text-gtext border-b border-gdivider pb-3">
-              面板访问入口、监听端口与防误封白名单
-            </h3>
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <label className="block text-gmuted mb-1">面板监听端口（重启服务后生效）</label>
-                <input
-                  type="number"
-                  value={settings.port || 9098}
-                  onChange={(e) => setSettings({ ...settings, port: Number(e.target.value) })}
-                  className="g-input font-mono"
-                />
-              </div>
-              <div>
-                <label className="block text-gmuted mb-1">安全入口路径（留空则关闭安全入口）</label>
-                <input
-                  value={settings.security_entrance || ''}
-                  onChange={(e) => setSettings({ ...settings, security_entrance: e.target.value })}
-                  placeholder="例如 /trace_admin88"
-                  className="g-input font-mono"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-gmuted mb-1">
-                防火墙封禁豁免白名单 IP / CDN 网段（逗号分隔，永不被自动拉黑）
-              </label>
-              <textarea
-                rows={3}
-                value={whitelistText}
-                onChange={(e) => setWhitelistText(e.target.value)}
-                className="g-input font-mono"
-                placeholder="127.0.0.1, ::1, 173.245.48.0/20"
-              />
-            </div>
-
-            <div className="pt-2 flex justify-end">
-              <button type="submit" disabled={saving} className="g-btn-primary">
-                <Save className="w-4 h-4" />
-                保存安全配置
-              </button>
-            </div>
-          </form>
-
-          <div className="space-y-5">
-            <form onSubmit={handlePasswordChange} className="g-card p-6 space-y-3.5">
-              <h3 className="text-sm font-semibold text-gtext border-b border-gdivider pb-3">修改管理员账号与密码</h3>
-              <div className="grid grid-cols-2 gap-3">
+        <div className="space-y-5 text-xs">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <form onSubmit={requestSaveConfirmation} className="g-card p-6 space-y-4">
+              <h3 className="text-sm font-semibold text-gtext border-b border-gdivider pb-3">
+                面板访问入口、监听端口与系统级 IP 豁免配置
+              </h3>
+              <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-gmuted mb-1">管理员用户名</label>
-                  <input value={newUsername} onChange={(e) => setNewUsername(e.target.value)} className="g-input" />
+                  <label className="block text-gmuted mb-1">面板监听端口（重启服务后生效）</label>
+                  <input
+                    type="number"
+                    value={settings.port || 9098}
+                    onChange={(e) => setSettings({ ...settings, port: Number(e.target.value) })}
+                    className="g-input font-mono"
+                  />
                 </div>
                 <div>
-                  <label className="block text-gmuted mb-1">当前原密码</label>
+                  <label className="block text-gmuted mb-1">安全入口路径（留空则关闭安全入口）</label>
                   <input
-                    type="password"
-                    value={oldPassword}
-                    onChange={(e) => setOldPassword(e.target.value)}
-                    className="g-input"
-                    required
+                    value={settings.security_entrance || ''}
+                    onChange={(e) => setSettings({ ...settings, security_entrance: e.target.value })}
+                    placeholder="例如 /trace_admin88"
+                    className="g-input font-mono"
                   />
                 </div>
               </div>
+
               <div>
-                <label className="block text-gmuted mb-1">新密码（至少 6 位）</label>
-                <input
-                  type="password"
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  className="g-input"
-                  required
+                <label className="block text-gmuted mb-1">
+                  基础配置白名单 IP / 网段（逗号分隔，与下方「白名单管理中心」双向协同保护）
+                </label>
+                <textarea
+                  rows={3}
+                  value={whitelistText}
+                  onChange={(e) => setWhitelistText(e.target.value)}
+                  className="g-input font-mono"
+                  placeholder="127.0.0.1, ::1"
                 />
               </div>
-              <div className="flex justify-end">
-                <button type="submit" className="g-btn-secondary">
-                  更新账号密码
+
+              <div className="pt-2 flex justify-end">
+                <button type="submit" disabled={saving} className="g-btn-primary">
+                  <Save className="w-4 h-4" />
+                  保存安全入口与端口配置
                 </button>
               </div>
             </form>
 
-            <div className="g-card p-6 space-y-3">
-              <div className="flex items-center justify-between gap-2 border-b border-gdivider pb-3">
-                <div className="flex items-center gap-2">
-                  <RefreshCw className="w-4 h-4 text-gblue" />
-                  <h3 className="text-sm font-semibold text-gtext">私有仓库一键在线平滑更新 ({upd.repo || 'TraceTL/Trace-SUR'})</h3>
+            <div className="space-y-5">
+              <form onSubmit={handlePasswordChange} className="g-card p-6 space-y-3.5">
+                <h3 className="text-sm font-semibold text-gtext border-b border-gdivider pb-3">修改管理员账号与密码</h3>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-gmuted mb-1">管理员用户名</label>
+                    <input value={newUsername} onChange={(e) => setNewUsername(e.target.value)} className="g-input" />
+                  </div>
+                  <div>
+                    <label className="block text-gmuted mb-1">当前原密码</label>
+                    <input
+                      type="password"
+                      value={oldPassword}
+                      onChange={(e) => setOldPassword(e.target.value)}
+                      className="g-input"
+                      required
+                    />
+                  </div>
                 </div>
-                <span className="text-[11px] font-mono text-gmuted">当前 v{sysInfo?.version || '2.0.0'}</span>
-              </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-gmuted mb-1">私有 GitHub 仓库</label>
-                  <input
-                    value={upd.repo || 'TraceTL/Trace-SUR'}
-                    onChange={(e) => setSettings({ ...settings, update: { ...upd, repo: e.target.value } })}
-                    className="g-input font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-gmuted mb-1">只读 GitHub Token (Contents: Read-only)</label>
+                  <label className="block text-gmuted mb-1">新密码（至少 6 位）</label>
                   <input
                     type="password"
-                    value={upd.token || ''}
-                    onChange={(e) => setSettings({ ...settings, update: { ...upd, token: e.target.value } })}
-                    placeholder="github_pat_xxxx"
-                    className="g-input font-mono"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    className="g-input"
+                    required
                   />
                 </div>
-              </div>
-              {updInfo && (
-                <div className="bg-gsurface border border-gdivider rounded-xl p-3 flex items-center justify-between gap-3">
-                  <div>
-                    <div className="font-semibold text-gtext">
-                      {updInfo.has_update ? `发现新版本: ${updInfo.latest_version}` : `已是最新版本 (${updInfo.latest_version})`}
-                    </div>
-                    <div className="text-[11px] text-gmuted mt-0.5">当前运行: {updInfo.current_version}</div>
-                  </div>
-                  {updInfo.has_update && (
-                    <button type="button" onClick={handleApplyUpdate} disabled={applyingUpd} className="g-btn-primary !py-1.5 !px-3.5 !text-xs">
-                      {applyingUpd ? '正在升级...' : '一键在线升级'}
-                    </button>
-                  )}
+                <div className="flex justify-end">
+                  <button type="submit" className="g-btn-secondary">
+                    更新账号密码
+                  </button>
                 </div>
-              )}
-              <div className="flex items-center justify-between pt-1">
-                <span className="text-gmuted">SSH 终端也可随时执行 <code className="font-mono bg-gsurface px-1.5 py-0.5 rounded">trace update</code></span>
-                <button type="button" onClick={handleCheckUpdate} disabled={checkingUpd} className="g-btn-secondary !py-1.5 !px-3.5 !text-xs">
-                  <RefreshCw className={`w-3.5 h-3.5 text-gblue ${checkingUpd ? 'animate-spin' : ''}`} />
-                  {checkingUpd ? '检查中...' : '检查新版本'}
-                </button>
+              </form>
+
+              <div className="g-card p-6 space-y-3">
+                <div className="flex items-center justify-between gap-2 border-b border-gdivider pb-3">
+                  <div className="flex items-center gap-2">
+                    <RefreshCw className="w-4 h-4 text-gblue" />
+                    <h3 className="text-sm font-semibold text-gtext">
+                      GitHub 仓库一键在线平滑更新 ({upd.repo || 'TraceTL/Trace-SUR'})
+                    </h3>
+                  </div>
+                  <span className="text-[11px] font-mono text-gmuted">当前 v{sysInfo?.version || '2.1.0'}</span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-gmuted mb-1">GitHub 仓库 (支持公开免 Token 或私有仓库)</label>
+                    <input
+                      value={upd.repo || 'TraceTL/Trace-SUR'}
+                      onChange={(e) => setSettings({ ...settings, update: { ...upd, repo: e.target.value } })}
+                      className="g-input font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-gmuted mb-1">私有仓库 Token (公开仓库留空即可)</label>
+                    <input
+                      type="password"
+                      value={upd.token || ''}
+                      onChange={(e) => setSettings({ ...settings, update: { ...upd, token: e.target.value } })}
+                      placeholder="公开仓库无需填写"
+                      className="g-input font-mono"
+                    />
+                  </div>
+                </div>
+                {updInfo && (
+                  <div className="bg-gsurface border border-gdivider rounded-xl p-3 flex items-center justify-between gap-3">
+                    <div>
+                      <div className="font-semibold text-gtext">
+                        {updInfo.has_update
+                          ? `发现新版本: ${updInfo.latest_version}`
+                          : `已是最新版本 (${updInfo.latest_version})`}
+                      </div>
+                      <div className="text-[11px] text-gmuted mt-0.5">当前运行: {updInfo.current_version}</div>
+                    </div>
+                    {updInfo.has_update && (
+                      <button
+                        type="button"
+                        onClick={handleApplyUpdate}
+                        disabled={applyingUpd}
+                        className="g-btn-primary !py-1.5 !px-3.5 !text-xs"
+                      >
+                        {applyingUpd ? '正在升级...' : '一键在线升级'}
+                      </button>
+                    )}
+                  </div>
+                )}
+                <div className="flex items-center justify-between pt-1">
+                  <span className="text-gmuted">
+                    SSH 终端也可随时执行 <code className="font-mono bg-gsurface px-1.5 py-0.5 rounded">trace update</code>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCheckUpdate}
+                    disabled={checkingUpd}
+                    className="g-btn-secondary !py-1.5 !px-3.5 !text-xs"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 text-gblue ${checkingUpd ? 'animate-spin' : ''}`} />
+                    {checkingUpd ? '检查中...' : '检查新版本'}
+                  </button>
+                </div>
               </div>
             </div>
+          </div>
 
-            <div className="g-card p-6 space-y-3">
-              <div className="flex items-center gap-2">
-                <Server className="w-4 h-4 text-gblue" />
-                <h3 className="text-sm font-semibold text-gtext">多服务器节点集中接入预留 (Trace Agent)</h3>
-              </div>
-              <p className="text-gmuted leading-relaxed">
-                当前默认以单机模式独立运作；架构已内置远程节点汇总接口。未来如需将其他服务器的网站日志汇总至本面板，只需在从节点执行：
-              </p>
-              <div className="bg-[#202124] text-[#E8EAED] rounded-xl p-3.5 font-mono text-[11px] break-all flex items-center justify-between gap-2">
-                <span>{`trace agent --server ${window.location.origin} --token ${agentToken} --node node-02`}</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(
-                      `trace agent --server ${window.location.origin} --token ${agentToken} --node node-02`
-                    );
-                    setCopiedToken(true);
-                    setTimeout(() => setCopiedToken(false), 1800);
-                  }}
-                  className="p-1.5 rounded hover:bg-white/10 shrink-0 text-white"
-                >
-                  {copiedToken ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                </button>
-              </div>
+          {/* Interactive Whitelist Management Center (#10) */}
+          <WhitelistPanel notify={notify} />
+
+          <div className="g-card p-6 space-y-3">
+            <div className="flex items-center gap-2">
+              <Server className="w-4 h-4 text-gblue" />
+              <h3 className="text-sm font-semibold text-gtext">多服务器节点集中接入预留 (Trace Agent)</h3>
+            </div>
+            <p className="text-gmuted leading-relaxed">
+              当前默认以单机模式独立运作；架构已内置远程节点汇总接口。未来如需将其他服务器的网站日志汇总至本面板，只需在从节点执行：
+            </p>
+            <div className="bg-[#202124] text-[#E8EAED] rounded-xl p-3.5 font-mono text-[11px] break-all flex items-center justify-between gap-2">
+              <span>{`trace agent --server ${window.location.origin} --token ${agentToken} --node node-02`}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard.writeText(
+                    `trace agent --server ${window.location.origin} --token ${agentToken} --node node-02`
+                  );
+                  setCopiedToken(true);
+                  setTimeout(() => setCopiedToken(false), 1800);
+                }}
+                className="p-1.5 rounded hover:bg-white/10 shrink-0 text-white"
+              >
+                {copiedToken ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              </button>
             </div>
           </div>
         </div>
       )}
+
+      {/* Unified Secondary Confirmation & Impact Modal (#9) */}
+      <ConfirmDiffModal
+        open={pendingConfirm !== null}
+        title={pendingConfirm?.title || ''}
+        description={pendingConfirm?.description}
+        diffs={pendingConfirm?.diffs || []}
+        impacts={pendingConfirm?.impacts || []}
+        confirmText={pendingConfirm?.confirmText}
+        danger={pendingConfirm?.danger}
+        loading={saving || applyingUpd}
+        onConfirm={() => pendingConfirm?.execute()}
+        onClose={() => {
+          if (!saving && !applyingUpd) setPendingConfirm(null);
+        }}
+      />
     </div>
   );
 };

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"trace-panel/internal/enricher"
 	"trace-panel/internal/model"
 	"trace-panel/internal/storage"
 )
@@ -140,7 +141,7 @@ func (m *Manager) BlockIP(target, reason, siteID, adminClientIP string, duration
 		return nil, err
 	}
 
-	// Safety protection: never allow blocking loopback, current admin IP, or whitelisted IPs
+	settings := m.store.GetSettings()
 	if parsed := net.ParseIP(norm); parsed != nil {
 		if parsed.IsLoopback() {
 			return nil, errors.New("禁止封禁本地回环地址 (127.0.0.1)")
@@ -148,9 +149,10 @@ func (m *Manager) BlockIP(target, reason, siteID, adminClientIP string, duration
 		if adminClientIP != "" && norm == adminClientIP {
 			return nil, fmt.Errorf("安全保护：禁止封禁你当前登录面板的 IP (%s)", adminClientIP)
 		}
+		if enricher.IsKnownPublicCDN(parsed, settings.CustomCDNBlocks) {
+			return nil, fmt.Errorf("安全保护：%s 属于 CDN 边缘回源节点，封禁将导致正常访客无法访问网站", norm)
+		}
 	}
-
-	settings := m.store.GetSettings()
 	for _, wl := range settings.WhitelistIPs {
 		wl = strings.TrimSpace(wl)
 		if wl == norm {

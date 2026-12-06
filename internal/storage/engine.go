@@ -297,6 +297,9 @@ CREATE TABLE IF NOT EXISTS security_events (
 	category TEXT NOT NULL,
 	severity TEXT NOT NULL,
 	attack_label TEXT NOT NULL,
+	rule_id TEXT NOT NULL DEFAULT '',
+	anomaly_score INTEGER NOT NULL DEFAULT 0,
+	score_breakdown TEXT NOT NULL DEFAULT '',
 	source_ip TEXT NOT NULL,
 	country TEXT NOT NULL,
 	province TEXT NOT NULL,
@@ -304,6 +307,7 @@ CREATE TABLE IF NOT EXISTS security_events (
 	isp TEXT NOT NULL,
 	method TEXT NOT NULL,
 	target_uri TEXT NOT NULL,
+	user_agent TEXT NOT NULL DEFAULT '',
 	payload_snippet TEXT NOT NULL,
 	auto_banned INTEGER NOT NULL DEFAULT 0,
 	hit_count INTEGER NOT NULL DEFAULT 1
@@ -311,25 +315,79 @@ CREATE TABLE IF NOT EXISTS security_events (
 CREATE INDEX IF NOT EXISTS idx_sec_ts ON security_events(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_sec_cat_ts ON security_events(category, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_sec_ip_ts ON security_events(source_ip, ts DESC);
+
+CREATE TABLE IF NOT EXISTS custom_rules (
+	id TEXT PRIMARY KEY,
+	priority INTEGER NOT NULL DEFAULT 100,
+	payload TEXT NOT NULL,
+	hit_count INTEGER NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS whitelist_entries (
+	id TEXT PRIMARY KEY,
+	w_type TEXT NOT NULL,
+	val TEXT NOT NULL UNIQUE,
+	remark TEXT NOT NULL,
+	source TEXT NOT NULL,
+	created_at INTEGER NOT NULL
+);
 `
-	_, err := e.statsDB.Exec(schema)
-	return err
+	if _, err := e.statsDB.Exec(schema); err != nil {
+		return err
+	}
+	// Migrate existing security_events table columns safely on upgrade from v2.0.x
+	for _, colDDL := range []string{
+		`ALTER TABLE security_events ADD COLUMN rule_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE security_events ADD COLUMN anomaly_score INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE security_events ADD COLUMN score_breakdown TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE security_events ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''`,
+	} {
+		_, _ = e.statsDB.Exec(colDDL)
+	}
+	// One-time cleanup of legacy v2.0.0 fake Attack Drill rows so production is 100% real data
+	e.purgeLegacyDrillRowsOnce()
+	return nil
+}
+
+func (e *Engine) purgeLegacyDrillRowsOnce() {
+	var done string
+	if err := e.statsDB.QueryRow(`SELECT v FROM kv_store WHERE k = 'migrated_purge_drill_v21'`).Scan(&done); err == nil && done == "1" {
+		return
+	}
+	drillIPs := []string{
+		"185.220.101.42", "45.155.205.91", "104.21.56.88", "113.68.91.204",
+		"180.97.88.35", "115.193.112.64", "171.210.55.120", "58.49.102.77",
+		"27.193.81.44", "101.82.140.19", "114.242.66.15", "157.55.39.201",
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(drillIPs)), ",")
+	args := make([]any, len(drillIPs))
+	for i, ip := range drillIPs {
+		args[i] = ip
+	}
+	_, _ = e.statsDB.Exec(`DELETE FROM security_events WHERE source_ip IN (`+placeholders+`) AND rule_id = ''`, args...)
+	_, _ = e.statsDB.Exec(`INSERT INTO kv_store(k,v) VALUES('migrated_purge_drill_v21','1') ON CONFLICT(k) DO UPDATE SET v='1'`)
 }
 
 func DefaultSecurityPolicy() model.SecurityPolicy {
 	return model.SecurityPolicy{
-		EnableWAFDetect:    true,
-		EnableCCDetect:     true,
-		CCWindowSec:        10,
-		CCThresholdReqs:    120,
-		SYNFloodThreshold:  128,
-		AutoMitigate:       false, // Safe default: monitor & alert only until admin configures whitelist & enables auto-ban
-		AutoBanDurationSec: 3600,
-		WAFAutoBanHits:     5,
-		EnableSSHGuard:     true,
-		SSHMaxFails:        5,
-		SSLWarnDays:        14,
-		DefendedRegion:     "北京",
+		EnableWAFDetect:     true,
+		EnableCCDetect:      true,
+		SensitivityLevel:    "balanced",
+		CCWindowSec:         10,
+		CCThresholdReqs:     120,
+		CCBurstCapacity:     60,
+		CCSustainedQPS:      12.0,
+		WAFScoreThreshold:   5,
+		EnableCMSExclusions: true,
+		SYNFloodThreshold:   128,
+		AutoMitigate:        false,
+		AutoBanDurationSec:  3600,
+		WAFAutoBanHits:      5,
+		EnableSSHGuard:      true,
+		SSHMaxFails:         5,
+		SSLWarnDays:         14,
+		DefendedRegion:      "北京",
 	}
 }
 
@@ -391,11 +449,21 @@ func (e *Engine) loadOrInitSettings() error {
 			_ = e.statsDB.QueryRow(`SELECT v FROM kv_store WHERE k = 'jwt_secret'`).Scan(&jwtSec)
 			s.PasswordHash = pwHash
 			s.JWTSecret = jwtSec
+			if s.PasswordHash != "" {
+				s.Initialized = true
+			}
 			if s.BrandName == "" || s.BrandName == "TL" {
 				s.BrandName = "Trace"
 			}
 			if s.Security.CCWindowSec <= 0 {
 				s.Security = DefaultSecurityPolicy()
+			}
+			if s.Security.SensitivityLevel == "" {
+				s.Security.SensitivityLevel = "balanced"
+				s.Security.CCBurstCapacity = 60
+				s.Security.CCSustainedQPS = 12.0
+				s.Security.WAFScoreThreshold = 5
+				s.Security.EnableCMSExclusions = true
 			}
 			if s.Webhook.CooldownSec <= 0 {
 				s.Webhook = DefaultWebhookConfig()
@@ -403,6 +471,7 @@ func (e *Engine) loadOrInitSettings() error {
 			if s.Update.Repo == "" {
 				s.Update.Repo = "TraceTL/Trace-SUR"
 			}
+			e.syncLegacyWhitelistIPs(s.WhitelistIPs)
 			e.cfgMu.Lock()
 			e.settings = s
 			e.cfgMu.Unlock()
@@ -413,9 +482,6 @@ func (e *Engine) loadOrInitSettings() error {
 	initPass := os.Getenv("TRACE_INIT_PASSWORD")
 	if initPass == "" {
 		initPass = os.Getenv("TL_INIT_PASSWORD")
-	}
-	if initPass == "" {
-		initPass = randomHex(5)
 	}
 	initEntrance := os.Getenv("TRACE_INIT_ENTRANCE")
 	if initEntrance == "" {
@@ -429,14 +495,29 @@ func (e *Engine) loadOrInitSettings() error {
 		initEntrance = "/" + initEntrance
 	}
 
+	_, hasBaota := os.Stat("/www/server/panel")
+	btDetected := hasBaota == nil
+
 	port := 9098
+	initialized := false
+	adminUser := ""
+	pwHash := ""
+	if initPass != "" {
+		// Explicit env var override (used in automated tests or headless CI provisioning)
+		initialized = true
+		adminUser = "admin"
+		pwHash = HashPassword(initPass)
+	}
+
 	s := model.PanelSettings{
 		BrandName:        "Trace",
+		Initialized:      initialized,
+		BaotaCompatMode:  btDetected,
 		ListenAddr:       "0.0.0.0",
 		Port:             port,
 		SecurityEntrance: initEntrance,
-		AdminUser:        "admin",
-		PasswordHash:     HashPassword(initPass),
+		AdminUser:        adminUser,
+		PasswordHash:     pwHash,
 		JWTSecret:        randomHex(32),
 		AgentToken:       "trace_agent_" + randomHex(16),
 		GlobalFilter:     DefaultFilterRule(),
@@ -454,16 +535,7 @@ func (e *Engine) loadOrInitSettings() error {
 			Repo: "TraceTL/Trace-SUR",
 		},
 	}
-	// Persist initial credentials file (0600) so `tl` CLI and installer can display initial password
-	credInfo := map[string]string{
-		"username":          s.AdminUser,
-		"initial_password":  initPass,
-		"security_entrance": s.SecurityEntrance,
-	}
-	if b, err := json.MarshalIndent(credInfo, "", "  "); err == nil {
-		_ = os.WriteFile(filepath.Join(e.dataDir, "initial_credentials.json"), b, 0600)
-	}
-
+	e.syncLegacyWhitelistIPs(s.WhitelistIPs)
 	return e.SaveSettings(s)
 }
 

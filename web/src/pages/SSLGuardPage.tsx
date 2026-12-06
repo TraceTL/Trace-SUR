@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Lock, RefreshCw, ShieldCheck, AlertTriangle, TerminalSquare, ShieldBan } from 'lucide-react';
+import { Lock, RefreshCw, ShieldCheck, TerminalSquare, ShieldBan, FileSearch } from 'lucide-react';
 import { apiFetch, buildTimeQuery, formatUnixTime, TimeRangeState } from '../api';
 import { MotionCard } from '../components/MotionPrimitives';
 
@@ -7,8 +7,9 @@ export const SSLGuardPage: React.FC<{
   timeRange: TimeRangeState;
   refreshTick: number;
   onBlockIP: (ip: string) => void;
+  onInspectEvent: (eventId: number) => void;
   notify: (m: string, err?: boolean) => void;
-}> = ({ timeRange, refreshTick, onBlockIP, notify }) => {
+}> = ({ timeRange, refreshTick, onBlockIP, onInspectEvent, notify }) => {
   const [certs, setCerts] = useState<any[]>([]);
   const [scanning, setScanning] = useState(false);
   const [sshEvents, setSshEvents] = useState<any[]>([]);
@@ -165,7 +166,11 @@ export const SSLGuardPage: React.FC<{
                 </tr>
               )}
               {sshEvents.map((ev) => (
-                <tr key={ev.id} className="hover:bg-gsurface/60">
+                <tr
+                  key={ev.id}
+                  onClick={() => onInspectEvent(ev.id)}
+                  className="hover:bg-gblue-tint/25 cursor-pointer transition"
+                >
                   <td className="py-3 px-5 text-gmuted">{formatUnixTime(ev.timestamp)}</td>
                   <td className="py-3 px-4 font-mono font-semibold text-gtext">{ev.source_ip}</td>
                   <td className="py-3 px-4 text-gmuted">
@@ -173,20 +178,31 @@ export const SSLGuardPage: React.FC<{
                   </td>
                   <td className="py-3 px-4 text-gtext">{ev.payload_snippet}</td>
                   <td className="py-3 px-4 text-right font-semibold text-gred">{ev.hit_count}</td>
-                  <td className="py-3 px-5 text-right">
-                    {ev.auto_banned ? (
-                      <span className="px-2.5 py-0.5 rounded-full bg-gred-tint text-gred font-medium">
-                        已自动封禁
-                      </span>
-                    ) : (
+                  <td className="py-3 px-5 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                    <div className="inline-flex items-center gap-1.5">
                       <button
-                        onClick={() => onBlockIP(ev.source_ip)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-gred-tint text-gred hover:bg-gred hover:text-white transition font-medium"
+                        type="button"
+                        onClick={() => onInspectEvent(ev.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-gblue/35 text-gblue hover:bg-gblue-tint transition font-medium"
                       >
-                        <ShieldBan className="w-3 h-3" />
-                        封禁
+                        <FileSearch className="w-3 h-3" />
+                        详情 / 加白
                       </button>
-                    )}
+                      {ev.auto_banned ? (
+                        <span className="px-2.5 py-0.5 rounded-full bg-gred-tint text-gred font-medium">
+                          已自动封禁
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onBlockIP(ev.source_ip)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-gred-tint text-gred hover:bg-gred hover:text-white transition font-medium"
+                        >
+                          <ShieldBan className="w-3 h-3" />
+                          封禁
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}

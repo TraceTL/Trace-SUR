@@ -9,12 +9,13 @@ import {
   Cpu,
   Globe2,
   Zap,
-  Sparkles,
+  FileSearch,
+  ShieldCheck,
+  Sliders,
 } from 'lucide-react';
 import chinaGeo from '../maps/china.json';
 import worldGeo from '../maps/world.json';
 import {
-  CHINA_PROVINCE_COORDS,
   WORLD_COUNTRY_MAP,
   resolveOriginCoord,
   resolveTargetCoord,
@@ -29,6 +30,7 @@ import {
 } from '../api';
 import { EChartBox } from '../components/EChartBox';
 import { AnimatedNumber, MotionCard, SlidingTabs } from '../components/MotionPrimitives';
+import { CustomRulesPanel, WhitelistPanel } from '../components/DefenseRulesAndWhitelist';
 
 let mapsRegistered = false;
 function ensureMapsRegistered() {
@@ -38,21 +40,24 @@ function ensureMapsRegistered() {
   mapsRegistered = true;
 }
 
+type SecuritySubView = 'posture' | 'rules' | 'whitelist';
+
 export const SecurityPage: React.FC<{
   siteId: string;
   timeRange: TimeRangeState;
   refreshTick: number;
   onBlockIP: (ip: string) => void;
+  onInspectEvent: (eventId: number) => void;
   notify: (m: string, err?: boolean) => void;
-}> = ({ siteId, timeRange, refreshTick, onBlockIP, notify }) => {
+}> = ({ siteId, timeRange, refreshTick, onBlockIP, onInspectEvent, notify }) => {
   ensureMapsRegistered();
 
+  const [subView, setSubView] = useState<SecuritySubView>('posture');
   const [mapMode, setMapMode] = useState<'world' | 'china'>('world');
   const [posture, setPosture] = useState<any>(null);
   const [events, setEvents] = useState<any[]>([]);
   const [eventsTotal, setEventsTotal] = useState(0);
   const [catFilter, setCatFilter] = useState('all');
-  const [drilling, setDrilling] = useState(false);
 
   const loadAll = () => {
     const q = `${buildTimeQuery(timeRange)}&site_id=${encodeURIComponent(siteId)}`;
@@ -71,21 +76,6 @@ export const SecurityPage: React.FC<{
   useEffect(() => {
     loadAll();
   }, [siteId, timeRange, catFilter, refreshTick]);
-
-  const handleDrill = async () => {
-    setDrilling(true);
-    try {
-      const res = await apiFetch<{ injected_vectors: number }>('/api/v1/security/drill', {
-        method: 'POST',
-      });
-      notify(`已注入 ${res.injected_vectors} 组全球与中国多维模拟攻击（含 CC、SQLi、RCE、LFI、SSH 爆破），飞线已点亮`);
-      loadAll();
-    } catch (e: any) {
-      notify(e.message, true);
-    } finally {
-      setDrilling(false);
-    }
-  };
 
   const mapOption = useMemo<echarts.EChartsOption>(() => {
     const defended = posture?.defended_region || '北京';
@@ -111,7 +101,6 @@ export const SecurityPage: React.FC<{
     for (const fv of flyVectors) {
       const srcCoord = resolveOriginCoord(mapMode, fv.country, fv.province);
       if (!srcCoord) continue;
-      // Skip zero-length self arc
       if (Math.abs(srcCoord[0] - targetCoord[0]) < 0.05 && Math.abs(srcCoord[1] - targetCoord[1]) < 0.05) {
         continue;
       }
@@ -143,7 +132,7 @@ export const SecurityPage: React.FC<{
           if (params.seriesType === 'lines') {
             return `<div style="font-weight:600;color:#D93025;">⚡ ${params.data.attackLabel}</div>
               <div style="margin-top:4px;font-size:12px;">${params.data.fromName} → ${params.data.toName}</div>
-              <div style="color:#5F6368;font-size:11px;margin-top:2px;">累计攻击载荷: <strong>${formatNumber(params.data.value)}</strong> 次</div>`;
+              <div style="color:#5F6368;font-size:11px;margin-top:2px;">累计真实攻击载荷: <strong>${formatNumber(params.data.value)}</strong> 次</div>`;
           }
           if (params.seriesType === 'effectScatter') {
             if (Array.isArray(params.value) && params.value[2] === -1) {
@@ -324,6 +313,9 @@ export const SecurityPage: React.FC<{
   const underAttack = net.under_cc_attack || net.under_syn_flood;
   const rankRegions = mapMode === 'china' ? posture?.china_provinces || [] : posture?.world_countries || [];
   const maxRank = rankRegions[0]?.requests || 1;
+  const sensLevel = posture?.policy?.sensitivity_level || 'balanced';
+  const sensLabel =
+    sensLevel === 'relaxed' ? '宽松防误报档' : sensLevel === 'strict' ? '高敏严格档' : '平衡推荐档';
 
   const sevBadge = (sev: string) => {
     if (sev === 'critical') return 'bg-gred-tint text-gred';
@@ -333,7 +325,7 @@ export const SecurityPage: React.FC<{
 
   return (
     <div className="space-y-5">
-      {/* Real-time L3/L4 + L7 Security Status Banner */}
+      {/* Real-time L3/L4 + L7 Security Status Banner + Sub-view Switcher */}
       <MotionCard index={0} className="p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3.5">
           <div
@@ -344,9 +336,9 @@ export const SecurityPage: React.FC<{
             {underAttack ? <Flame className="w-6 h-6" /> : <Radar className="w-6 h-6" />}
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center flex-wrap gap-2">
               <h2 className="text-base font-semibold text-gtext">
-                {underAttack ? '⚠️ 正在遭受实时流量洪泛冲击' : '全栈 CC / DDoS 与主动威胁雷达运行正常'}
+                {underAttack ? '⚠️ 正在遭受实时流量洪泛冲击' : 'CrowdSec + OWASP CRS 双核威胁雷达运行中'}
               </h2>
               <span
                 className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
@@ -355,234 +347,301 @@ export const SecurityPage: React.FC<{
               >
                 {posture?.policy?.auto_mitigate ? '自动防火墙联防已开启' : '仅监测告警模式'}
               </span>
+              <span className="px-2 py-0.5 rounded-full bg-ggreen-tint text-ggreen text-[11px] font-medium">
+                {sensLabel}
+              </span>
             </div>
             <p className="text-xs text-gmuted mt-0.5">
-              实时监测 7 层 HTTP CC 突发、SQL注入/XSS/RCE/目录穿越载荷、宿主机网卡吞吐与 TCP SYN_RECV 半连接队列
+              100% 真实生产流量检测：自动剥离静态资源与搜索引擎蜘蛛，融合令牌桶突发确认与异常累积评分防误判
             </p>
           </div>
         </div>
 
-        <button onClick={handleDrill} disabled={drilling} className="g-btn-secondary !border-gblue/40 !text-gblue">
-          <Sparkles className="w-4 h-4" />
-          {drilling ? '注入演练中...' : '模拟攻击演练（点亮全球/中国飞线）'}
-        </button>
+        <SlidingTabs
+          layoutId="security-center-subview"
+          size="xs"
+          value={subView}
+          onChange={setSubView}
+          options={[
+            {
+              key: 'posture',
+              label: (
+                <>
+                  <Radar className="w-3.5 h-3.5" />
+                  实时攻击态势与审计
+                </>
+              ),
+            },
+            {
+              key: 'rules',
+              label: (
+                <>
+                  <Sliders className="w-3.5 h-3.5" />
+                  自定义防御规则
+                </>
+              ),
+            },
+            {
+              key: 'whitelist',
+              label: (
+                <>
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  白名单管理中心
+                </>
+              ),
+            },
+          ]}
+        />
       </MotionCard>
 
-      {/* 6 Security & Network Layer KPI Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5">
-        <SecKPI label="累计拦截/捕获攻击" val={posture?.total_hits || 0} accent="text-gred" />
-        <SecKPI label="独立攻击源 IP 数" val={posture?.unique_ips || 0} accent="text-gtext" />
-        <SecKPI label="自动封禁处置次数" val={posture?.auto_banned || 0} accent="text-gblue" />
-        <div className="g-card p-4">
-          <div className="text-[11px] text-gmuted flex items-center gap-1">
-            <Activity className="w-3.5 h-3.5 text-gblue" />
-            网卡实时入/出带宽
-          </div>
-          <div className="text-lg font-semibold text-gtext mt-1.5 tabular-nums">
-            {(net.rx_mbps || 0).toFixed(2)} / {(net.tx_mbps || 0).toFixed(2)} <span className="text-xs font-normal text-gmuted">Mbps</span>
-          </div>
-          <div className="text-[11px] text-gmuted mt-1 tabular-nums">包速率: {formatNumber(net.rx_pps || 0)} PPS</div>
-        </div>
-        <div className="g-card p-4">
-          <div className="text-[11px] text-gmuted flex items-center gap-1">
-            <Cpu className="w-3.5 h-3.5 text-gyellow" />
-            SYN_RECV 半连接数
-          </div>
-          <div className={`text-lg font-semibold mt-1.5 tabular-nums ${net.under_syn_flood ? 'text-gred' : 'text-gtext'}`}>
-            {formatNumber(net.syn_recv_count || 0)}
-          </div>
-          <div className="text-[11px] text-gmuted mt-1 tabular-nums">
-            活跃连接: {formatNumber(net.established_count || 0)}
-          </div>
-        </div>
-        <div className="g-card p-4">
-          <div className="text-[11px] text-gmuted flex items-center gap-1">
-            <Zap className="w-3.5 h-3.5 text-ggreen" />
-            应用层实时 QPS
-          </div>
-          <div className="text-lg font-semibold text-gtext mt-1.5 tabular-nums">
-            {(posture?.realtime_qps || 0).toFixed(1)} <span className="text-xs font-normal text-gmuted">req/s</span>
-          </div>
-          <div className="text-[11px] text-gmuted mt-1">超阈值 CC 源: {net.active_cc_hosts || 0} 个</div>
-        </div>
-      </div>
+      {subView === 'rules' && <CustomRulesPanel refreshTick={refreshTick} notify={notify} />}
 
-      {/* Main Attack Geo Flyline Map + Right Region & Category Breakdown */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <MotionCard index={2} className="p-5 lg:col-span-8 flex flex-col">
-          <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-            <div className="flex items-center gap-2">
-              <Globe2 className="w-4 h-4 text-gblue" />
-              <h3 className="text-sm font-semibold text-gtext">
-                实时攻击来源地区分布与轨迹飞线图（离线矢量引擎）
-              </h3>
-            </div>
-            <SlidingTabs
-              layoutId="attack-map-view-tabs"
-              size="xs"
-              value={mapMode}
-              onChange={setMapMode}
-              options={[
-                { key: 'world', label: '🌍 全球世界态势图' },
-                { key: 'china', label: '🇨🇳 中国省级态势图' },
-              ]}
-            />
-          </div>
+      {subView === 'whitelist' && <WhitelistPanel refreshTick={refreshTick} notify={notify} />}
 
-          <EChartBox option={mapOption} height={410} />
-        </MotionCard>
-
-        <div className="lg:col-span-4 space-y-5 flex flex-col">
-          {/* Top Attack Origins */}
-          <MotionCard index={3} className="p-5 flex-1">
-            <h3 className="text-sm font-semibold text-gtext mb-3">
-              {mapMode === 'china' ? '国内攻击来源省份 Top 榜' : '全球攻击来源国家/地区 Top 榜'}
-            </h3>
-            {rankRegions.length === 0 ? (
-              <div className="py-12 text-center text-xs text-gmuted">
-                当前时段暂无攻击记录，可点击右上角「模拟攻击演练」预览效果
+      {subView === 'posture' && (
+        <>
+          {/* 6 Security & Network Layer KPI Cards */}
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5">
+            <SecKPI label="累计捕获真实攻击" val={posture?.total_hits || 0} accent="text-gred" />
+            <SecKPI label="独立攻击源 IP 数" val={posture?.unique_ips || 0} accent="text-gtext" />
+            <SecKPI label="自动封禁处置次数" val={posture?.auto_banned || 0} accent="text-gblue" />
+            <div className="g-card p-4">
+              <div className="text-[11px] text-gmuted flex items-center gap-1">
+                <Activity className="w-3.5 h-3.5 text-gblue" />
+                网卡实时入/出带宽
               </div>
-            ) : (
-              <div className="space-y-2.5">
-                {rankRegions.slice(0, 7).map((r: any, idx: number) => (
-                  <div key={r.name} className="text-xs tabular-nums">
-                    <div className="flex justify-between mb-1">
-                      <span className="font-medium text-gtext">
-                        {idx + 1}. {r.name}
-                      </span>
-                      <span className="text-gmuted">
-                        <strong className="text-gred">{formatNumber(r.requests)}</strong> 次 ({r.ip_count} IP)
-                      </span>
-                    </div>
-                    <div className="h-1.5 bg-gsurface rounded-full overflow-hidden">
-                      <div
-                        className="h-full rounded-full"
-                        style={{
-                          width: `${Math.max(5, (r.requests / maxRank) * 100)}%`,
-                          backgroundColor: idx === 0 ? '#EA4335' : GOOGLE_PALETTE[idx % GOOGLE_PALETTE.length],
-                        }}
-                      />
-                    </div>
+              <div className="text-lg font-semibold text-gtext mt-1.5 tabular-nums">
+                {(net.rx_mbps || 0).toFixed(2)} / {(net.tx_mbps || 0).toFixed(2)}{' '}
+                <span className="text-xs font-normal text-gmuted">Mbps</span>
+              </div>
+              <div className="text-[11px] text-gmuted mt-1 tabular-nums">包速率: {formatNumber(net.rx_pps || 0)} PPS</div>
+            </div>
+            <div className="g-card p-4">
+              <div className="text-[11px] text-gmuted flex items-center gap-1">
+                <Cpu className="w-3.5 h-3.5 text-gyellow" />
+                SYN_RECV 半连接数
+              </div>
+              <div className={`text-lg font-semibold mt-1.5 tabular-nums ${net.under_syn_flood ? 'text-gred' : 'text-gtext'}`}>
+                {formatNumber(net.syn_recv_count || 0)}
+              </div>
+              <div className="text-[11px] text-gmuted mt-1 tabular-nums">
+                活跃连接: {formatNumber(net.established_count || 0)}
+              </div>
+            </div>
+            <div className="g-card p-4">
+              <div className="text-[11px] text-gmuted flex items-center gap-1">
+                <Zap className="w-3.5 h-3.5 text-ggreen" />
+                应用层实时 QPS
+              </div>
+              <div className="text-lg font-semibold text-gtext mt-1.5 tabular-nums">
+                {(posture?.realtime_qps || 0).toFixed(1)} <span className="text-xs font-normal text-gmuted">req/s</span>
+              </div>
+              <div className="text-[11px] text-gmuted mt-1">活跃异常源: {net.active_cc_hosts || 0} 个</div>
+            </div>
+          </div>
+
+          {/* Main Attack Geo Flyline Map + Right Region & Category Breakdown */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <MotionCard index={2} className="p-5 lg:col-span-8 flex flex-col">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+                <div className="flex items-center gap-2">
+                  <Globe2 className="w-4 h-4 text-gblue" />
+                  <h3 className="text-sm font-semibold text-gtext">
+                    实时真实攻击来源地区分布与轨迹飞线图（离线矢量引擎）
+                  </h3>
+                </div>
+                <SlidingTabs
+                  layoutId="attack-map-view-tabs"
+                  size="xs"
+                  value={mapMode}
+                  onChange={setMapMode}
+                  options={[
+                    { key: 'world', label: '🌍 全球世界态势图' },
+                    { key: 'china', label: '🇨🇳 中国省级态势图' },
+                  ]}
+                />
+              </div>
+
+              <EChartBox option={mapOption} height={410} />
+            </MotionCard>
+
+            <div className="lg:col-span-4 space-y-5 flex flex-col">
+              {/* Top Attack Origins */}
+              <MotionCard index={3} className="p-5 flex-1">
+                <h3 className="text-sm font-semibold text-gtext mb-3">
+                  {mapMode === 'china' ? '国内攻击来源省份 Top 榜' : '全球攻击来源国家/地区 Top 榜'}
+                </h3>
+                {rankRegions.length === 0 ? (
+                  <div className="py-12 text-center text-xs text-gmuted">
+                    当前时段暂无真实攻击事件，所有托管站点运行安全平稳
                   </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {rankRegions.slice(0, 7).map((r: any, idx: number) => (
+                      <div key={r.name} className="text-xs tabular-nums">
+                        <div className="flex justify-between mb-1">
+                          <span className="font-medium text-gtext">
+                            {idx + 1}. {r.name}
+                          </span>
+                          <span className="text-gmuted">
+                            <strong className="text-gred">{formatNumber(r.requests)}</strong> 次 ({r.ip_count} IP)
+                          </span>
+                        </div>
+                        <div className="h-1.5 bg-gsurface rounded-full overflow-hidden">
+                          <div
+                            className="h-full rounded-full"
+                            style={{
+                              width: `${Math.max(5, (r.requests / maxRank) * 100)}%`,
+                              backgroundColor: idx === 0 ? '#EA4335' : GOOGLE_PALETTE[idx % GOOGLE_PALETTE.length],
+                            }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </MotionCard>
+
+              {/* L3/L4 Bandwidth & SYN_RECV Live Curve */}
+              <MotionCard index={4} className="p-5">
+                <h3 className="text-sm font-semibold text-gtext mb-2">宿主机网络层吞吐与半连接实时曲线</h3>
+                <EChartBox option={netTrendOption} height={175} />
+              </MotionCard>
+            </div>
+          </div>
+
+          {/* Real-time Security Threat Audit Log Table (#10 Clickable Rows + Detail/Whitelist Drawer) */}
+          <MotionCard index={5} className="overflow-hidden">
+            <div className="p-4 border-b border-gdivider flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 text-gred" />
+                  <h3 className="text-sm font-semibold text-gtext">
+                    威胁检测与自动处置审计流水（共 {formatNumber(eventsTotal)} 起安全事件）
+                  </h3>
+                </div>
+                <p className="text-[11px] text-gmuted mt-0.5">
+                  点击任意一行或右侧「详情 / 加白」可查看完整载荷、关联访问日志，并支持一键加入白名单或解封
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                {[
+                  { k: 'all', l: '全部威胁' },
+                  { k: 'cc_flood', l: 'CC 洪泛' },
+                  { k: 'ddos_net', l: 'SYN DDoS' },
+                  { k: 'rce', l: 'RCE 命令执行' },
+                  { k: 'sqli', l: 'SQL 注入' },
+                  { k: 'lfi', l: '目录穿越' },
+                  { k: 'xss', l: 'XSS 跨站' },
+                  { k: 'scanner', l: '恶意扫描器' },
+                  { k: 'custom_rule', l: '自定义规则' },
+                  { k: 'ssh_brute', l: 'SSH 爆破' },
+                ].map((item) => (
+                  <button
+                    key={item.k}
+                    onClick={() => setCatFilter(item.k)}
+                    className={`g-chip border ${
+                      catFilter === item.k
+                        ? 'bg-gblue-tint border-gblue text-gblue'
+                        : 'bg-white border-gborder text-gmuted hover:bg-gsurface'
+                    }`}
+                  >
+                    {item.l}
+                  </button>
                 ))}
               </div>
-            )}
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs tabular-nums">
+                <thead className="bg-gsurface border-b border-gdivider text-gmuted">
+                  <tr>
+                    <th className="py-3 px-4">时间</th>
+                    <th className="py-3 px-3">风险等级 / 攻击类型</th>
+                    <th className="py-3 px-3">攻击源 IP 与归属地</th>
+                    <th className="py-3 px-3">受攻站点与目标</th>
+                    <th className="py-3 px-3">命中攻击载荷 / 突发详情</th>
+                    <th className="py-3 px-3 text-right">攻击次数</th>
+                    <th className="py-3 px-4 text-right">取证与联动处置</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gdivider">
+                  {events.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="py-14 text-center text-gmuted">
+                        所选时段未捕获到匹配的安全攻击事件
+                      </td>
+                    </tr>
+                  )}
+                  {events.map((ev) => (
+                    <tr
+                      key={ev.id}
+                      onClick={() => onInspectEvent(ev.id)}
+                      className="hover:bg-gblue-tint/25 transition cursor-pointer"
+                    >
+                      <td className="py-3 px-4 text-gmuted whitespace-nowrap">{formatUnixTime(ev.timestamp)}</td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold mr-1.5 ${sevBadge(ev.severity)}`}>
+                          {String(ev.severity || '').toUpperCase()}
+                        </span>
+                        <span className="font-medium text-gtext">{ev.attack_label}</span>
+                        {ev.anomaly_score > 0 && (
+                          <span className="ml-1.5 text-[10px] font-mono text-gmuted">({ev.anomaly_score}分)</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <div className="font-mono font-semibold text-gtext">{ev.source_ip}</div>
+                        <div className="text-[11px] text-gmuted">
+                          {[ev.country, ev.province, ev.isp].filter(Boolean).join(' · ')}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 max-w-[220px]">
+                        <div className="font-medium text-gtext truncate">{ev.site_name}</div>
+                        <div className="font-mono text-[11px] text-gmuted truncate" title={ev.target_uri}>
+                          {ev.method} {ev.target_uri}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 max-w-sm">
+                        <code className="text-[11px] font-mono bg-gsurface px-2 py-1 rounded block truncate" title={ev.payload_snippet}>
+                          {ev.payload_snippet}
+                        </code>
+                      </td>
+                      <td className="py-3 px-3 text-right font-semibold text-gred">{formatNumber(ev.hit_count)}</td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onInspectEvent(ev.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-gblue/35 text-gblue hover:bg-gblue-tint transition font-medium"
+                          >
+                            <FileSearch className="w-3 h-3" />
+                            详情 / 加白
+                          </button>
+                          {ev.auto_banned ? (
+                            <span className="px-2.5 py-1 rounded-full bg-gred-tint text-gred font-medium text-[11px]">
+                              已自动封禁
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => onBlockIP(ev.source_ip)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-gred/40 text-gred hover:bg-gred hover:text-white transition font-medium"
+                            >
+                              <ShieldBan className="w-3 h-3" />
+                              封禁
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </MotionCard>
-
-          {/* L3/L4 Bandwidth & SYN_RECV Live Curve */}
-          <MotionCard index={4} className="p-5">
-            <h3 className="text-sm font-semibold text-gtext mb-2">宿主机网络层吞吐与半连接实时曲线</h3>
-            <EChartBox option={netTrendOption} height={175} />
-          </MotionCard>
-        </div>
-      </div>
-
-      {/* Real-time Security Threat Audit Log Table */}
-      <MotionCard index={5} className="overflow-hidden">
-        <div className="p-4 border-b border-gdivider flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <ShieldAlert className="w-4 h-4 text-gred" />
-            <h3 className="text-sm font-semibold text-gtext">
-              威胁检测与自动处置审计流水（共 {formatNumber(eventsTotal)} 起安全事件）
-            </h3>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            {[
-              { k: 'all', l: '全部威胁' },
-              { k: 'cc_flood', l: 'CC 洪泛' },
-              { k: 'ddos_net', l: 'SYN DDoS' },
-              { k: 'rce', l: 'RCE 命令执行' },
-              { k: 'sqli', l: 'SQL 注入' },
-              { k: 'lfi', l: '目录穿越' },
-              { k: 'xss', l: 'XSS 跨站' },
-              { k: 'scanner', l: '恶意扫描器' },
-              { k: 'ssh_brute', l: 'SSH 爆破' },
-            ].map((item) => (
-              <button
-                key={item.k}
-                onClick={() => setCatFilter(item.k)}
-                className={`g-chip border ${
-                  catFilter === item.k
-                    ? 'bg-gblue-tint border-gblue text-gblue'
-                    : 'bg-white border-gborder text-gmuted hover:bg-gsurface'
-                }`}
-              >
-                {item.l}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs tabular-nums">
-            <thead className="bg-gsurface border-b border-gdivider text-gmuted">
-              <tr>
-                <th className="py-3 px-4">时间</th>
-                <th className="py-3 px-3">风险等级 / 攻击类型</th>
-                <th className="py-3 px-3">攻击源 IP 与归属地</th>
-                <th className="py-3 px-3">受攻站点与目标</th>
-                <th className="py-3 px-3">命中攻击载荷 / 突发详情</th>
-                <th className="py-3 px-3 text-right">攻击次数</th>
-                <th className="py-3 px-4 text-right">联动处置</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gdivider">
-              {events.length === 0 && (
-                <tr>
-                  <td colSpan={7} className="py-14 text-center text-gmuted">
-                    所选时段未捕获到匹配的安全攻击事件
-                  </td>
-                </tr>
-              )}
-              {events.map((ev) => (
-                <tr key={ev.id} className="hover:bg-gsurface/60 transition">
-                  <td className="py-3 px-4 text-gmuted whitespace-nowrap">{formatUnixTime(ev.timestamp)}</td>
-                  <td className="py-3 px-3 whitespace-nowrap">
-                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold mr-1.5 ${sevBadge(ev.severity)}`}>
-                      {ev.severity.toUpperCase()}
-                    </span>
-                    <span className="font-medium text-gtext">{ev.attack_label}</span>
-                  </td>
-                  <td className="py-3 px-3 whitespace-nowrap">
-                    <div className="font-mono font-semibold text-gtext">{ev.source_ip}</div>
-                    <div className="text-[11px] text-gmuted">
-                      {[ev.country, ev.province, ev.isp].filter(Boolean).join(' · ')}
-                    </div>
-                  </td>
-                  <td className="py-3 px-3 max-w-[220px]">
-                    <div className="font-medium text-gtext truncate">{ev.site_name}</div>
-                    <div className="font-mono text-[11px] text-gmuted truncate" title={ev.target_uri}>
-                      {ev.method} {ev.target_uri}
-                    </div>
-                  </td>
-                  <td className="py-3 px-3 max-w-sm">
-                    <code className="text-[11px] font-mono bg-gsurface px-2 py-1 rounded block truncate" title={ev.payload_snippet}>
-                      {ev.payload_snippet}
-                    </code>
-                  </td>
-                  <td className="py-3 px-3 text-right font-semibold text-gred">{formatNumber(ev.hit_count)}</td>
-                  <td className="py-3 px-4 text-right whitespace-nowrap">
-                    {ev.auto_banned ? (
-                      <span className="px-2.5 py-1 rounded-full bg-gred-tint text-gred font-medium text-[11px]">
-                        已自动封禁
-                      </span>
-                    ) : (
-                      <button
-                        onClick={() => onBlockIP(ev.source_ip)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-gred/40 text-gred hover:bg-gred hover:text-white transition font-medium"
-                      >
-                        <ShieldBan className="w-3 h-3" />
-                        手动封禁
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </MotionCard>
+        </>
+      )}
     </div>
   );
 };
