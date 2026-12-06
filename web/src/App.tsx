@@ -68,7 +68,7 @@ export const App: React.FC = () => {
   const [initialized, setInitialized] = useState(true);
   const [authed, setAuthed] = useState(false);
   const [username, setUsername] = useState('admin');
-  const [panelVersion, setPanelVersion] = useState('2.3.0');
+  const [panelVersion, setPanelVersion] = useState('2.3.1');
   const [baotaInfo, setBaotaInfo] = useState<any>(null);
   const [autoRefreshSec, setAutoRefreshSec] = useState(10);
 

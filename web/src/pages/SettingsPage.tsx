@@ -2194,7 +2194,7 @@ export const SettingsPage: React.FC<{
                       GitHub 仓库一键在线平滑更新 ({upd.repo || 'TraceTL/Trace-SUR'})
                     </h3>
                   </div>
-                  <span className="text-[11px] font-mono text-gmuted">当前 v{sysInfo?.version || '2.3.0'}</span>
+                  <span className="text-[11px] font-mono text-gmuted">当前 v{sysInfo?.version || '2.3.1'}</span>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>

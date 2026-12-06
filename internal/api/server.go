@@ -33,7 +33,7 @@ import (
 	"trace-panel/internal/updater"
 )
 
-const PanelVersion = "2.3.0"
+const PanelVersion = "2.3.1"
 
 type Server struct {
 	store     *storage.Engine
@@ -1216,7 +1216,7 @@ func (s *Server) handleSyncCloudRules(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": st, "warning": err.Error()})
 		return
 	}
-	s.audit(r, "cloud_rules_sync", st.Version, fmt.Sprintf("热同步 %d 组 CVE 漏洞规则与 %d 条 OWASP 扫描器特征", st.RuleCount, st.ScannerCount), true)
+	s.audit(r, "cloud_rules_sync", st.Version, fmt.Sprintf("热同步 Nuclei %d 条全球 CVE (%d Web高精规则) + OWASP CRS %d 条核心字典特征", st.NucleiCVEs, st.NucleiWebRules, st.CRSDictCount+st.ScannerCount), true)
 	writeJSON(w, http.StatusOK, map[string]any{"status": st})
 }
 

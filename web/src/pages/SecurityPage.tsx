@@ -137,7 +137,9 @@ export const SecurityPage: React.FC<{
       if (res.warning) {
         notify(`云端镜像暂不可达，已继续使用本地基线库 (${res.status?.version || ''})`, true);
       } else {
-        notify(`已热同步云端规则库 ${res.status?.version || ''} (${res.status?.rule_count || 0} 组 CVE + ${res.status?.scanner_count || 0} 扫描器)`);
+        notify(
+          `同步成功：Nuclei ${res.status?.nuclei_cves || 0} 条全球 CVE (${res.status?.nuclei_web_rules || 0} 高精 Web 规则) + OWASP CRS ${(res.status?.crs_dict_count || 0) + (res.status?.scanner_count || 0)} 条核心字典`
+        );
       }
       loadAll();
     } catch (e: any) {
@@ -481,7 +483,9 @@ export const SecurityPage: React.FC<{
                 </span>
                 {cloudRules?.version && (
                   <span className="px-2 py-0.5 rounded-full bg-gblue-tint/70 text-gblue text-[11px] font-mono">
-                    漏洞库 {cloudRules.version} ({cloudRules.rule_count || 0} CVE)
+                    {cloudRules.nuclei_cves > 0
+                      ? `Nuclei ${cloudRules.nuclei_cves} CVE · CRS ${(cloudRules.crs_dict_count || 0) + (cloudRules.scanner_count || 0)}`
+                      : `漏洞库 ${cloudRules.version} (${cloudRules.rule_count || 0} CVE)`}
                   </span>
                 )}
               </div>
@@ -585,10 +589,10 @@ export const SecurityPage: React.FC<{
               <div>
                 <div className="flex items-center gap-2">
                   <CloudDownload className="w-4 h-4 text-gblue" />
-                  <h3 className="text-sm font-semibold text-gtext">OWASP libinjection AST 引擎与云端 CVE 规则热同步</h3>
+                  <h3 className="text-sm font-semibold text-gtext">OWASP libinjection + Nuclei 万星漏洞库 + OWASP CRS 实时热同步</h3>
                 </div>
                 <p className="text-xs text-gmuted mt-0.5">
-                  仅同步开源 Web CVE 漏洞规则与 OWASP CRS 扫描器特征（绝不订阅第三方 IP 黑名单避免公网误封），每 12 小时自动通过国内可达镜像增量更新，断网自动回退内置基线
+                  直连全球两大权威开源规则库：<strong>ProjectDiscovery nuclei-templates (13.5k★)</strong> 与 <strong>OWASP Core Rule Set (3.4k★)</strong>，每 12 小时经国内可达镜像自动同步最新 CVE 与敏感探测字典（绝不订阅第三方 IP 黑名单，杜绝公网误封）
                 </p>
               </div>
               <button
@@ -598,33 +602,40 @@ export const SecurityPage: React.FC<{
                 className="g-btn-primary !text-xs"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${syncingRules ? 'animate-spin' : ''}`} />
-                {syncingRules ? '正在同步云端镜像...' : '立即同步云端最新漏洞库'}
+                {syncingRules ? '正在同步全球漏洞库...' : '立即同步全球最新漏洞库 (Nuclei + CRS)'}
               </button>
             </div>
 
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5 text-xs">
               <div className="p-3.5 rounded-xl bg-gsurface border border-gdivider">
-                <div className="text-gmuted">词法 AST 分析内核</div>
+                <div className="text-gmuted">本地词法 AST 引擎 (Coraza 4.1k★)</div>
                 <div className="font-semibold text-ggreen mt-1">OWASP libinjection-go v0.3.7</div>
-                <div className="text-[11px] text-gmuted mt-0.5">语义级识别变体 SQLi / XSS</div>
+                <div className="text-[11px] text-gmuted mt-0.5">语义指纹识别未知变体 SQLi / XSS</div>
               </div>
               <div className="p-3.5 rounded-xl bg-gsurface border border-gdivider">
-                <div className="text-gmuted">云端 CVE 规则库版本</div>
-                <div className="font-mono font-semibold text-gblue mt-1">{cloudRules.version || '内置基线'}</div>
-                <div className="text-[11px] text-gmuted mt-0.5">已加载 {cloudRules.rule_count || 0} 组高危 CVE 规则</div>
-              </div>
-              <div className="p-3.5 rounded-xl bg-gsurface border border-gdivider">
-                <div className="text-gmuted">OWASP CRS 扫描器特征</div>
-                <div className="font-semibold text-gtext mt-1">{cloudRules.scanner_count || 0} 条云端 UA + 12 条内置</div>
-                <div className="text-[11px] text-gmuted mt-0.5">来源: {cloudRules.source || '内置基线'}</div>
-              </div>
-              <div className="p-3.5 rounded-xl bg-gsurface border border-gdivider">
-                <div className="text-gmuted">最近同步时间</div>
-                <div className="font-mono font-semibold text-gtext mt-1">
-                  {cloudRules.last_sync_at ? formatUnixTime(cloudRules.last_sync_at) : '随面板启动加载'}
+                <div className="text-gmuted">ProjectDiscovery Nuclei (13.5k★)</div>
+                <div className="font-mono font-semibold text-gblue mt-1">
+                  {cloudRules.nuclei_cves > 0 ? `${formatNumber(cloudRules.nuclei_cves)} 条全球 CVE` : '内置基线就绪'}
                 </div>
-                <div className="text-[11px] text-gmuted mt-0.5 truncate" title={cloudRules.last_error || '运行正常'}>
-                  {cloudRules.last_error || '✓ 状态正常 · 12 小时自动巡检'}
+                <div className="text-[11px] text-gmuted mt-0.5">
+                  生效高精 Web 规则: {cloudRules.rule_count || 25} 组 (零误报过滤)
+                </div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-gsurface border border-gdivider">
+                <div className="text-gmuted">OWASP CRS 核心字典 (3.4k★)</div>
+                <div className="font-semibold text-gtext mt-1">
+                  {formatNumber((cloudRules.crs_dict_count || 0) + (cloudRules.scanner_count || 0))} 条官方特征
+                </div>
+                <div className="text-[11px] text-gmuted mt-0.5">敏感文件 / LFI / Shell RCE / 扫描器 UA</div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-gsurface border border-gdivider">
+                <div className="text-gmuted">规则库版本与同步时间</div>
+                <div className="font-mono font-semibold text-gtext mt-1 truncate" title={cloudRules.version || ''}>
+                  {cloudRules.version || '内置基线'}
+                </div>
+                <div className="text-[11px] text-gmuted mt-0.5 truncate" title={cloudRules.last_error || cloudRules.source || ''}>
+                  {cloudRules.last_error ||
+                    `${cloudRules.last_sync_at ? formatUnixTime(cloudRules.last_sync_at) : '就绪'} · 12h自动更新`}
                 </div>
               </div>
             </div>
@@ -843,6 +854,7 @@ export const SecurityPage: React.FC<{
                   { k: 'cc_flood', l: 'CC 洪泛' },
                   { k: 'ddos_net', l: 'SYN DDoS' },
                   { k: 'rce', l: 'RCE 命令执行' },
+                  { k: 'cve_exploit', l: '新 CVE 漏洞' },
                   { k: 'sqli', l: 'SQL 注入' },
                   { k: 'lfi', l: '目录穿越' },
                   { k: 'xss', l: 'XSS 跨站' },

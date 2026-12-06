@@ -189,14 +189,17 @@ type WebshellFinding struct {
 	DetectedAt int64  `json:"detected_at"`
 }
 
-// CloudRulesStatus describes the live OWASP CRS + Cloud CVE rule engine state.
+// CloudRulesStatus describes the live ProjectDiscovery Nuclei + OWASP CRS + Baseline rule engine state.
 type CloudRulesStatus struct {
-	Version      string `json:"version"`
-	RuleCount    int    `json:"rule_count"`
-	ScannerCount int    `json:"scanner_count"`
-	LastSyncAt   int64  `json:"last_sync_at"`
-	Source       string `json:"source"`
-	LastError    string `json:"last_error,omitempty"`
+	Version        string `json:"version"`
+	RuleCount      int    `json:"rule_count"`
+	ScannerCount   int    `json:"scanner_count"`
+	NucleiCVEs     int    `json:"nuclei_cves"`
+	NucleiWebRules int    `json:"nuclei_web_rules"`
+	CRSDictCount   int    `json:"crs_dict_count"`
+	LastSyncAt     int64  `json:"last_sync_at"`
+	Source         string `json:"source"`
+	LastError      string `json:"last_error,omitempty"`
 }
 
 // NetworkTelemetry holds real-time L3/L4 host NIC throughput and TCP state metrics for DDoS detection.

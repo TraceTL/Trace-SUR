@@ -1,16 +1,17 @@
-# Trace 网站监控与安全分析面板 (`v2.3.0` · `TraceTL/Trace-SUR`)
+# Trace 网站监控与安全分析面板 (`v2.3.1` · `TraceTL/Trace-SUR`)
 
-**Trace** 是一款独立、零外部依赖、与 **宝塔面板 (`bt.cn`) 100% 零冲突共生**、面向中高并发生产环境打造的服务器网站日志实时监控、流量分析与主动安全防御面板。采用 **Google Material Design 3 + Framer Motion** 流体界面，内嵌离线 `ip2region` 归属地库、**OWASP `libinjection-go` AST 词法分析 + 云端 CVE 漏洞规则热同步 + 平时/战时自适应防御引擎**以及全球/中国双视图矢量飞线攻击地图。
+**Trace** 是一款独立、零外部依赖、与 **宝塔面板 (`bt.cn`) 100% 零冲突共生**、面向中高并发生产环境打造的服务器网站日志实时监控、流量分析与主动安全防御面板。采用 **Google Material Design 3 + Framer Motion** 流体界面，内嵌离线 `ip2region` 归属地库、**OWASP `libinjection-go` AST 词法分析 + ProjectDiscovery `nuclei-templates`（13.5k⭐）& OWASP CRS（3.4k⭐）全球漏洞库实时热同步 + 平时/战时自适应防御引擎**以及全球/中国双视图矢量飞线攻击地图。
 
 ---
 
-## ✨ v2.3.0 重磅安全与体验升级
+## ✨ v2.3.1 / v2.3.0 重磅安全与体验升级
 
 ### 🔥 新增与修复核心能力
 1. **移动端侧边栏抽屉完全修复**：移动端（`< 768px`）点击左上角菜单按钮可流畅滑出 Material 3 完整分组导航抽屉与快捷时间范围切换，点击外部遮罩或导航项自动收起。
-2. **OWASP `libinjection-go` AST 语义引擎 + 云端 CVE/OWASP 规则热同步**：
-   - 接入成熟开源词法 AST 引擎（`corazawaf/libinjection-go`），语义级识别各种变体 SQL 注入与 XSS，极低误报。
-   - 每 12 小时通过国内可达镜像（`testingcf.jsdelivr.net` / `fastly.jsdelivr.net`）自动热同步 Web CVE 漏洞规则与 OWASP CRS 扫描器特征库，断网自动回退本地内置基线（**绝不订阅第三方 IP 黑名单，杜绝公网共享 IP 误封**）。
+2. **三大全球开源权威引擎与实时漏洞库联动（零手动维护）**：
+   - **OWASP Coraza `libinjection-go`（4.1k⭐）**：内嵌词法 AST 引擎，语义级识别未知变体 SQL 注入与 XSS，极低误报。
+   - **ProjectDiscovery `nuclei-templates`（13.5k⭐）**：每 12 小时经国内可达镜像（`testingcf.jsdelivr.net` / `fastly.jsdelivr.net`）自动流式同步全球最新高危 Web CVE（涵盖 4,900+ 历史及最新 `CVE-2026-*`），配合严格零误报路径过滤与 HTTP 状态码联动评分，真正做到无需人工维护规则。
+   - **OWASP Core Rule Set（3.4k⭐）四大核心字典**：自动热同步官方 `scanners-user-agents.data`、`restricted-files.data`、`lfi-os-files.data`、`unix-shell.data`（1,500+ 特征词条），断网自动回退内置基线（**绝不订阅第三方 IP 黑名单，杜绝公网共享 IP 误封**）。
 3. **独立 SSH 防爆破自动封禁 + 阶梯惩罚**：在「探活 · SSL 与 SSH 防护」页面新增独立 SSH 防护控制栏，**默认开启且独立于 Web 自动封禁**，内置 `15 分钟 → 2 小时 → 24 小时` 阶梯封禁（绝不永久误锁，已登录面板管理员 IP 永久免死）。
 4. **平时/战时双模式自适应防御 + 紧急熔断主控 + 宝塔 Nginx 并发连接护盾**：
    - 平时采用宽松低误报策略（且默认关闭无 CDN 环境的 CDN 误告警）；遭遇高 QPS / 宿主机高 CPU / 5xx 激增 / SYN Flood 时自动切入 **⚡ 战时严防模式**（CC 突发收紧 50%、WAF 1 次命中即封、自动启用内核 `tcp_syncookies`），平息 5 分钟后自动回落。

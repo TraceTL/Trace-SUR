@@ -118,6 +118,7 @@ type ipBehaviorBucket struct {
 	alertedWinID  int64
 	wafWinID      int64
 	wafHighHits   int
+	cveProbeHits  int
 }
 
 type compiledCustomRule struct {
@@ -168,10 +169,16 @@ type Engine struct {
 	prevCPUTotal uint64
 	sshLogSource atomic.Value // string: "/var/log/auth.log" | "/var/log/secure" | "systemd-journald" | "inactive"
 
-	cloudMu       sync.RWMutex
-	cloudRules    []cloudCVERule
-	cloudScanners []string
-	cloudStatus   model.CloudRulesStatus
+	cloudMu              sync.RWMutex
+	cloudRules           []cloudCVERule
+	cloudScanners        []string
+	nucleiExact          map[string]nucleiCVERef
+	nucleiQuery          map[string]nucleiCVERef
+	crsRestrictedExact   map[string]bool
+	crsRestrictedDotPref []string
+	crsLFIFiles          []string
+	crsShellTokens       []string
+	cloudStatus          model.CloudRulesStatus
 
 	wartimeMu        sync.RWMutex
 	wartimeUntil     int64
@@ -845,9 +852,15 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 		}
 	}
 
-	// Stage 3.C: Hot-synced Cloud Web CVE Rules (CVE-2024/2025/2026 & high-value exploit signatures)
+	// Stage 3.C: Embedded Baseline + Custom Cloud Web CVE Rules (Header/Body/URI exploits)
 	e.cloudMu.RLock()
 	cRules := e.cloudRules
+	nExact := e.nucleiExact
+	nQuery := e.nucleiQuery
+	rExact := e.crsRestrictedExact
+	rDotPref := e.crsRestrictedDotPref
+	lfiList := e.crsLFIFiles
+	shellList := e.crsShellTokens
 	e.cloudMu.RUnlock()
 	for _, cr := range cRules {
 		hitPattern := ""
@@ -889,6 +902,140 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 		}
 	}
 
+	// Stage 3.D: ProjectDiscovery nuclei-templates (13.5k★) O(1) Live Web CVE Engine
+	pLow := strings.ToLower(ent.Path)
+	var matchedNuclei *nucleiCVERef
+	if len(nExact) > 0 && pLow != "" {
+		if ref, ok := nExact[pLow]; ok {
+			rCopy := ref
+			matchedNuclei = &rCopy
+		}
+	}
+	if matchedNuclei == nil && len(nQuery) > 0 && normQuery != "" && strings.Contains(normQuery, "option=com_") {
+		for qk, ref := range nQuery {
+			if strings.Contains(normQuery, qk) {
+				rCopy := ref
+				matchedNuclei = &rCopy
+				break
+			}
+		}
+	}
+	if matchedNuclei != nil {
+		nowSec := time.Now().Unix()
+		winID5m := nowSec / 300
+		e.rateMu.Lock()
+		b := e.buckets[ent.RemoteIP]
+		if b == nil {
+			b = &ipBehaviorBucket{tokens: 60, lastRefillMs: time.Now().UnixMilli(), wafWinID: winID5m}
+			e.buckets[ent.RemoteIP] = b
+		}
+		if b.wafWinID != winID5m {
+			b.wafWinID = winID5m
+			b.wafHighHits = 0
+			b.cveProbeHits = 0
+		}
+		b.cveProbeHits++
+		probes := b.cveProbeHits
+		e.rateMu.Unlock()
+
+		if matchedNuclei.HighConf || ent.Status >= 400 || probes >= 2 {
+			totalScore += 6
+			breakdowns = append(breakdowns, fmt.Sprintf("%s(Nuclei实时CVE库 +6分)", matchedNuclei.ID))
+			if topCat == "" || topCat == "scanner" || topSev != "critical" {
+				topCat = "cve_exploit"
+				topSev = "critical"
+				topLabel = fmt.Sprintf("云端新 CVE 漏洞利用 (%s)", matchedNuclei.ID)
+				topRuleID = matchedNuclei.ID
+				topSnippet = fmt.Sprintf("[%s] %s (%s)", matchedNuclei.ID, matchedNuclei.Name, truncateStr(ent.URI, 120))
+			}
+		} else {
+			// Zero-FP guard: 200 OK on non-vendor path only adds weak score (2 < threshold 5)
+			totalScore += 2
+			breakdowns = append(breakdowns, fmt.Sprintf("%s(Nuclei弱路径提示 +2分)", matchedNuclei.ID))
+		}
+	}
+
+	// Stage 3.E: OWASP Core Rule Set (3.4k★) Live Dictionaries (Restricted Files, LFI OS Files, Unix Shell RCE)
+	if pLow != "" && (len(rDotPref) > 0 || len(rExact) > 0) {
+		restrictedHit := ""
+		isDotFile := false
+		for _, pref := range rDotPref {
+			if strings.HasPrefix(pLow, pref) || strings.Contains(pLow, pref) {
+				restrictedHit = pref
+				isDotFile = true
+				break
+			}
+		}
+		if restrictedHit == "" && len(rExact) > 0 {
+			if rExact[pLow] {
+				restrictedHit = pLow
+			} else if slashIdx := strings.LastIndexByte(pLow, '/'); slashIdx >= 0 {
+				seg := pLow[slashIdx:]
+				if rExact[seg] {
+					restrictedHit = seg
+				}
+			}
+			if strings.HasPrefix(restrictedHit, "/.") {
+				isDotFile = true
+			}
+		}
+		if restrictedHit != "" {
+			if isDotFile || ent.Status >= 400 {
+				totalScore += 6
+				breakdowns = append(breakdowns, fmt.Sprintf("CRS-930130(OWASP敏感文件:%s +6分)", restrictedHit))
+				if topCat == "" || topCat == "scanner" {
+					topCat = "sensitive_probe"
+					topSev = "high"
+					topLabel = "OWASP CRS 敏感配置/凭据探测"
+					topRuleID = "CRS-930130"
+					topSnippet = fmt.Sprintf("[%s] %s", restrictedHit, truncateStr(ent.URI, 150))
+				}
+			} else {
+				totalScore += 2
+				breakdowns = append(breakdowns, fmt.Sprintf("CRS-930130(敏感文件名弱提示:%s +2分)", restrictedHit))
+			}
+		}
+	}
+
+	if normQuery != "" || normBody != "" || strings.Contains(normURI, "..") {
+		payloadHay := normQuery + " " + normBody
+		if strings.Contains(normURI, "..") {
+			payloadHay = normURI + " " + payloadHay
+		}
+		for _, lfiTok := range lfiList {
+			if strings.Contains(payloadHay, lfiTok) {
+				totalScore += 6
+				breakdowns = append(breakdowns, fmt.Sprintf("CRS-930120(OWASP系统文件LFI:%s +6分)", lfiTok))
+				if topCat == "" || topCat == "scanner" {
+					topCat = "lfi"
+					topSev = "high"
+					topLabel = "OWASP CRS 系统敏感文件读取 (LFI)"
+					topRuleID = "CRS-930120"
+					topSnippet = fmt.Sprintf("[%s] %s", lfiTok, truncateStr(payloadHay, 150))
+				}
+				break
+			}
+		}
+	}
+
+	if normQuery != "" || normBody != "" {
+		shellHay := normQuery + " " + normBody
+		for _, shTok := range shellList {
+			if strings.Contains(shellHay, shTok) {
+				totalScore += 6
+				breakdowns = append(breakdowns, fmt.Sprintf("CRS-932160(OWASP Shell命令注入:%s +6分)", shTok))
+				if topCat == "" || topCat == "scanner" || topSev != "critical" {
+					topCat = "rce"
+					topSev = "critical"
+					topLabel = "OWASP CRS 远程 Shell 命令注入 (RCE)"
+					topRuleID = "CRS-932160"
+					topSnippet = fmt.Sprintf("[%s] %s", shTok, truncateStr(shellHay, 150))
+				}
+				break
+			}
+		}
+	}
+
 	if totalScore < threshold || topCat == "" {
 		return
 	}
@@ -909,6 +1056,7 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 	if b.wafWinID != wafWinID {
 		b.wafWinID = wafWinID
 		b.wafHighHits = 0
+		b.cveProbeHits = 0
 	}
 	b.wafHighHits++
 	wafHits = b.wafHighHits

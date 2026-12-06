@@ -539,4 +539,83 @@ func TestFullTracePanelEndToEnd(t *testing.T) {
 	if _, err := os.Stat(evilFile); err != nil {
 		t.Fatalf("read-only guarantee violated: webshell scanner deleted file %s!", evilFile)
 	}
+
+	// 14. v2.3.1 Verification: ProjectDiscovery nuclei-templates (13.5k★) + OWASP CRS (3.4k★) Core Dictionaries & Zero-FP Guard
+	syntheticNuclei := strings.Join([]string{
+		`{"ID":"CVE-2026-55040","Info":{"Name":"Microsoft SharePoint Server - JWT Auth Bypass","Severity":"critical","Description":"Freely retrievable from /_layouts/15/metadata/json/1 without auth."},"file_path":"javascript/cves/2026/CVE-2026-55040.yaml"}`,
+		`{"ID":"CVE-2026-99001","Info":{"Name":"Vendor Auto Login Bypass","Severity":"high","Description":"Unauthenticated access at /api/v1/auto_login allows bypass."},"file_path":"http/cves/2026/CVE-2026-99001.yaml"}`,
+		`{"ID":"CVE-2026-99002","Info":{"Name":"Generic Dashboard Auth","Severity":"high","Description":"Affects /dashboard/auth/login endpoint."},"file_path":"http/cves/2026/CVE-2026-99002.yaml"}`,
+	}, "\n")
+	nTotal, nRules := sec.IngestNucleiJSONL(strings.NewReader(syntheticNuclei))
+	if nTotal != 3 || nRules < 2 {
+		t.Fatalf("expected IngestNucleiJSONL to parse 3 CVEs and >=2 high-precision rules, got total=%d rules=%d", nTotal, nRules)
+	}
+	crsCnt := sec.IngestOWASPCRSData(
+		"arachni\ncommix\nmozilla\n",
+		".aws/\n.git/\nconfig.json\nconfig_prod.json\n",
+		"/etc/passwd\n.bash_history\n",
+		"${IFS}\n/bin/sh\npython\nsort\n",
+	)
+	if crsCnt < 5 {
+		t.Fatalf("expected IngestOWASPCRSData to load >=5 safe tokens, got %d", crsCnt)
+	}
+
+	// (a) Must CATCH: CVE-2026-55040 high-conf vendor path, /api/v1/auto_login on 404, /.aws/credentials, and ${IFS} RCE
+	mustCatch := []struct {
+		ip, uri, want string
+		status        int
+	}{
+		{"198.51.100.241", "/_layouts/15/metadata/json/1", "CVE-2026-55040", 200},
+		{"198.51.100.242", "/api/v1/auto_login", "CVE-2026-99001", 404},
+		{"198.51.100.243", "/.aws/credentials", "CRS-930130", 404},
+		{"198.51.100.244", "/run?cmd=${IFS}/bin/sh", "CRS-932160", 200},
+	}
+	for _, tc := range mustCatch {
+		ln := `{"ts":` + nowStr + `.0,"ip":"` + tc.ip + `","port":56000,"host":"www.trace-cloud.cn","method":"GET","uri":"` + tc.uri + `","status":` + strconv.Itoa(tc.status) + `,"bytes":128,"rt":0.01,"ua":"Mozilla/5.0"}`
+		if ent, ok := parser.ParseAccessLine("local", "site_demo_portal", "www.trace-cloud.cn", ln, rule, true); ok {
+			sec.InspectEntry(ent)
+		}
+		wCheck := authedReq("GET", "/api/v1/security/events?range=30d&ip="+tc.ip, "")
+		if !strings.Contains(wCheck.Body.String(), tc.want) {
+			t.Fatalf("expected %s to trigger %s, got: %s", tc.uri, tc.want, wCheck.Body.String())
+		}
+	}
+
+	// (b) Must NEVER false-positive on normal 200 OK routes (/dashboard/auth/login, /config.json, /blog/python-guide, /api/v1/auto_login 200)
+	mustAllow := []struct {
+		ip, uri string
+	}{
+		{"198.51.100.245", "/dashboard/auth/login"},
+		{"198.51.100.246", "/config.json"},
+		{"198.51.100.247", "/blog/python-guide?sort=desc"},
+		{"198.51.100.248", "/api/v1/auto_login"},
+	}
+	for _, tc := range mustAllow {
+		ln := `{"ts":` + nowStr + `.0,"ip":"` + tc.ip + `","port":56001,"host":"www.trace-cloud.cn","method":"GET","uri":"` + tc.uri + `","status":200,"bytes":1024,"rt":0.01,"ua":"Mozilla/5.0 Chrome/131.0"}`
+		if ent, ok := parser.ParseAccessLine("local", "site_demo_portal", "www.trace-cloud.cn", ln, rule, true); ok {
+			sec.InspectEntry(ent)
+		}
+		wCheck := authedReq("GET", "/api/v1/security/events?range=30d&ip="+tc.ip, "")
+		if strings.Contains(wCheck.Body.String(), tc.ip) {
+			t.Fatalf("ZERO-FP VIOLATION: benign 200 OK path %s triggered false positive: %s", tc.uri, wCheck.Body.String())
+		}
+	}
+
+	// (c) Verify live upstream sync endpoint returns 200 OK (and populates Nuclei + OWASP CRS counts when online)
+	wSync := authedReq("POST", "/api/v1/security/cloud-rules/sync", `{}`)
+	if wSync.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/security/cloud-rules/sync failed (%d): %s", wSync.Code, wSync.Body.String())
+	}
+	var syncResp struct {
+		Status struct {
+			NucleiCVEs   int `json:"nuclei_cves"`
+			CRSDictCount int `json:"crs_dict_count"`
+		} `json:"status"`
+	}
+	_ = json.Unmarshal(wSync.Body.Bytes(), &syncResp)
+	t.Logf("Live upstream sync result: nuclei_cves=%d, crs_dict_count=%d", syncResp.Status.NucleiCVEs, syncResp.Status.CRSDictCount)
+	if syncResp.Status.NucleiCVEs < 1000 || syncResp.Status.CRSDictCount < 500 {
+		t.Fatalf("expected live sync to fetch >1000 Nuclei CVEs and >500 OWASP CRS entries, got nuclei=%d crs=%d (body=%s)",
+			syncResp.Status.NucleiCVEs, syncResp.Status.CRSDictCount, wSync.Body.String())
+	}
 }
