@@ -1,4 +1,4 @@
-# Trace 网站监控与安全分析面板 (`v2.3.1` · `TraceTL/Trace-SUR`)
+# Trace 网站监控与安全分析面板 (`v2.3.2` · `TraceTL/Trace-SUR`)
 
 **Trace** 是一款独立、零外部依赖、与 **宝塔面板 (`bt.cn`) 100% 零冲突共生**、面向中高并发生产环境打造的服务器网站日志实时监控、流量分析与主动安全防御面板。采用 **Google Material Design 3 + Framer Motion** 流体界面，内嵌离线 `ip2region` 归属地库、**OWASP `libinjection-go` AST 词法分析 + ProjectDiscovery `nuclei-templates`（13.5k⭐）& OWASP CRS（3.4k⭐）全球漏洞库实时热同步 + 平时/战时自适应防御引擎**以及全球/中国双视图矢量飞线攻击地图。
 

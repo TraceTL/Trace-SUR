@@ -618,4 +618,10 @@ func TestFullTracePanelEndToEnd(t *testing.T) {
 		t.Fatalf("expected live sync to fetch >1000 Nuclei CVEs and >500 OWASP CRS entries, got nuclei=%d crs=%d (body=%s)",
 			syncResp.Status.NucleiCVEs, syncResp.Status.CRSDictCount, wSync.Body.String())
 	}
+
+	// (d) Verify v2.3.2 async update progress endpoint
+	wUpdProg := authedReq("GET", "/api/v1/system/update/progress", "")
+	if wUpdProg.Code != http.StatusOK || !strings.Contains(wUpdProg.Body.String(), `"phase"`) {
+		t.Fatalf("GET /api/v1/system/update/progress failed (%d): %s", wUpdProg.Code, wUpdProg.Body.String())
+	}
 }

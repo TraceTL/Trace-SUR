@@ -33,7 +33,7 @@ import (
 	"trace-panel/internal/updater"
 )
 
-const PanelVersion = "2.3.1"
+const PanelVersion = "2.3.2"
 
 type Server struct {
 	store     *storage.Engine
@@ -273,6 +273,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/system/status", s.authRequired(s.handleSystemStatus))
 	mux.HandleFunc("GET /api/v1/system/update/check", s.authRequired(s.handleCheckUpdate))
 	mux.HandleFunc("POST /api/v1/system/update/apply", s.authRequired(s.handleApplyUpdate))
+	mux.HandleFunc("GET /api/v1/system/update/progress", s.authRequired(s.handleUpdateProgress))
 	mux.HandleFunc("POST /api/v1/storage/cleanup", s.authRequired(s.handleStorageCleanup))
 	mux.HandleFunc("POST /api/v1/demo/seed", s.authRequired(s.handleSeedDemo))
 	mux.HandleFunc("DELETE /api/v1/demo/clear", s.authRequired(s.handleClearDemo))
@@ -1687,23 +1688,32 @@ func (s *Server) handleCheckUpdate(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, info)
 }
 
-func (s *Server) handleApplyUpdate(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleUpdateProgress(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, updater.GetUpdateProgress())
+}
+
+func (s *Server) handleApplyUpdate(w http.ResponseWriter, r *http.Request) {
 	cfg := s.store.GetSettings().Update
 	repo, token, proxy := updater.ResolveCredentials(s.store.DataDir(), cfg.Repo, cfg.Token, cfg.Proxy)
-	info, err := updater.ApplySelfUpdate(repo, token, proxy, PanelVersion)
+	prog, err := updater.StartAsyncSelfUpdate(repo, token, proxy, PanelVersion, func() {
+		// Detached restart via systemd, with clean self-exit fallback so systemd Restart=always always spawns the new binary.
+		go func() {
+			time.Sleep(1200 * time.Millisecond)
+			_ = exec.Command("sh", "-c", "systemctl restart trace-panel >/dev/null 2>&1 &").Start()
+			time.Sleep(3500 * time.Millisecond)
+			os.Exit(0)
+		}()
+	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.audit(r, "self_update_started", PanelVersion, "启动后台异步在线平滑升级", true)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"version": info.LatestVersion,
-		"message": "新版本已替换完成，服务将在 2 秒后自动平滑重启",
+		"ok":       true,
+		"progress": prog,
+		"message":  "已启动后台高速下载与校验，请查看下方实时升级进度条",
 	})
-	go func() {
-		time.Sleep(1500 * time.Millisecond)
-		_ = exec.Command("systemctl", "restart", "trace-panel").Run()
-	}()
 }
 
 func (s *Server) handleStorageCleanup(w http.ResponseWriter, _ *http.Request) {

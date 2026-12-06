@@ -57,6 +57,8 @@ export const SettingsPage: React.FC<{
   const [checkingUpd, setCheckingUpd] = useState(false);
   const [applyingUpd, setApplyingUpd] = useState(false);
   const [updInfo, setUpdInfo] = useState<any>(null);
+  const [updProgress, setUpdProgress] = useState<any>(null);
+  const [reconnectingUpd, setReconnectingUpd] = useState(false);
 
   const [extText, setExtText] = useState('');
   const [statusText, setStatusText] = useState('');
@@ -121,7 +123,71 @@ export const SettingsPage: React.FC<{
 
   useEffect(() => {
     loadAll();
+    apiFetch('/api/v1/system/update/progress')
+      .then((p) => {
+        if (p && p.running) {
+          setUpdProgress(p);
+          setApplyingUpd(true);
+        }
+      })
+      .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!updProgress) return;
+    if (!updProgress.running && updProgress.phase !== 'restarting' && !reconnectingUpd) return;
+
+    const oldVer = String(sysInfo?.version || '').replace(/^v/, '');
+    let reconnectTicks = 0;
+
+    const timer = setInterval(async () => {
+      if (reconnectingUpd || updProgress.phase === 'restarting') {
+        reconnectTicks++;
+        try {
+          const boot = await apiFetch<{ version?: string }>('/api/v1/public/bootstrap');
+          const newVer = String(boot?.version || '').replace(/^v/, '');
+          if (newVer && (newVer !== oldVer || reconnectTicks >= 5)) {
+            clearInterval(timer);
+            setReconnectingUpd(false);
+            setApplyingUpd(false);
+            setUpdProgress(null);
+            setUpdInfo(null);
+            notify(`🎉 Trace 已平滑升级至 v${newVer} 并重启就绪！`);
+            loadAll();
+            onSettingsUpdated();
+          }
+        } catch {
+          // Server is restarting; keep waiting quietly
+        }
+        if (reconnectTicks > 30) {
+          clearInterval(timer);
+          setReconnectingUpd(false);
+          setApplyingUpd(false);
+          notify('服务重启时间较长，请手动刷新页面确认最新版本号');
+        }
+        return;
+      }
+
+      try {
+        const p = await apiFetch<any>('/api/v1/system/update/progress');
+        setUpdProgress(p);
+        if (p.phase === 'restarting' || p.phase === 'done') {
+          setReconnectingUpd(true);
+        } else if (p.phase === 'error') {
+          clearInterval(timer);
+          setApplyingUpd(false);
+          notify(p.error || '在线升级失败，请查看详情', true);
+        }
+      } catch {
+        // Connection drop right after replacing means service is restarting!
+        if ((updProgress?.percent || 0) >= 85) {
+          setReconnectingUpd(true);
+        }
+      }
+    }, 850);
+
+    return () => clearInterval(timer);
+  }, [updProgress?.phase, updProgress?.running, reconnectingUpd]);
 
   if (!settings) {
     return <div className="g-card p-12 text-center text-sm text-gmuted">正在加载全局配置...</div>;
@@ -684,25 +750,41 @@ export const SettingsPage: React.FC<{
       diffs: [
         {
           label: 'Trace 核心二进制版本',
-          before: updInfo?.current_version || sysInfo?.version || '2.1.0',
+          before: updInfo?.current_version || sysInfo?.version || '2.3.2',
           after: updInfo?.latest_version || '最新发行版',
         },
       ],
       impacts: [
-        '升级过程采用原子替换二进制并由 systemd 自动重启，预计耗时 3~5 秒。',
-        '所有 SQLite 统计数据、自定义防御规则、白名单与设置 100% 完整保留。',
+        '采用后台异步多线路高速下载（内置 15 秒断流自动切换防卡死）与 SHA256 强制校验，页面实时展示进度条。',
+        '采用 Linux 单步 POSIX 原子替换，绝不损坏运行中程序，所有数据库、规则与设置 100% 完整保留。',
       ],
       confirmText: '确认在线升级',
       execute: async () => {
         setApplyingUpd(true);
         try {
-          const res = await apiFetch<{ message: string }>('/api/v1/system/update/apply', { method: 'POST' });
-          notify(res.message || '更新成功，服务正在重启，请 5 秒后刷新页面');
+          // Persist proxy/token tweaks if user typed them before clicking upgrade
+          if ((settings?.update?.proxy || '') !== (origSettings?.update?.proxy || '') ||
+              (settings?.update?.token || '') !== (origSettings?.update?.token || '')) {
+            await apiFetch('/api/v1/settings', {
+              method: 'PUT',
+              body: JSON.stringify(buildUpdatedSettings()),
+            });
+          }
+          const res = await apiFetch<{ message: string; progress?: any }>('/api/v1/system/update/apply', { method: 'POST' });
           setPendingConfirm(null);
+          setReconnectingUpd(false);
+          setUpdProgress(
+            res.progress || {
+              running: true,
+              phase: 'checking',
+              percent: 5,
+              message: res.message || '正在后台启动高速升级...',
+            }
+          );
+          notify(res.message || '已启动后台平滑升级，请关注下方实时进度');
         } catch (err: any) {
-          notify(err.message, true);
-        } finally {
           setApplyingUpd(false);
+          notify(err.message, true);
         }
       },
     });
@@ -2194,11 +2276,11 @@ export const SettingsPage: React.FC<{
                       GitHub 仓库一键在线平滑更新 ({upd.repo || 'TraceTL/Trace-SUR'})
                     </h3>
                   </div>
-                  <span className="text-[11px] font-mono text-gmuted">当前 v{sysInfo?.version || '2.3.1'}</span>
+                  <span className="text-[11px] font-mono text-gmuted">当前 v{sysInfo?.version || '2.3.2'}</span>
                 </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   <div>
-                    <label className="block text-gmuted mb-1">官方发布源仓库 (已锁定 + SHA256 签名防篡改)</label>
+                    <label className="block text-gmuted mb-1">官方发布源仓库 (已锁定 + SHA256 防篡改)</label>
                     <input
                       value="TraceTL/Trace-SUR"
                       disabled
@@ -2215,7 +2297,58 @@ export const SettingsPage: React.FC<{
                       className="g-input font-mono"
                     />
                   </div>
+                  <div>
+                    <label className="block text-gmuted mb-1">自定义加速代理前缀 (可选，已内置国内多源)</label>
+                    <input
+                      value={upd.proxy || ''}
+                      onChange={(e) => setSettings({ ...settings, update: { ...upd, proxy: e.target.value } })}
+                      placeholder="留空自动启用国内高速镜像"
+                      className="g-input font-mono"
+                    />
+                  </div>
                 </div>
+                {updProgress && updProgress.phase !== 'idle' && (
+                  <div
+                    className={`rounded-xl p-3.5 border space-y-2 ${
+                      updProgress.phase === 'error'
+                        ? 'bg-gred-tint/40 border-gred/40'
+                        : 'bg-gblue-tint/40 border-gblue/30'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span
+                        className={`font-semibold ${
+                          updProgress.phase === 'error' ? 'text-gred' : 'text-gblue'
+                        }`}
+                      >
+                        {reconnectingUpd
+                          ? '🔄 服务正在平滑重启，等待新版本自动重连...'
+                          : updProgress.message || '正在执行升级...'}
+                      </span>
+                      <span className="font-mono font-bold text-gtext shrink-0">{updProgress.percent || 0}%</span>
+                    </div>
+                    <div className="w-full h-2 rounded-full bg-white/80 overflow-hidden border border-gdivider">
+                      <div
+                        className={`h-full rounded-full transition-all duration-300 ${
+                          updProgress.phase === 'error' ? 'bg-gred' : 'bg-gblue'
+                        }`}
+                        style={{ width: `${Math.max(4, Math.min(100, updProgress.percent || 0))}%` }}
+                      />
+                    </div>
+                    {updProgress.phase === 'error' && (
+                      <div className="flex items-center justify-between text-[11px] text-gred">
+                        <span>{updProgress.error}</span>
+                        <button
+                          type="button"
+                          onClick={() => setUpdProgress(null)}
+                          className="underline font-medium ml-2 shrink-0"
+                        >
+                          关闭提示
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
                 {updInfo && (
                   <div className="bg-gsurface border border-gdivider rounded-xl p-3 flex items-center justify-between gap-3">
                     <div>
