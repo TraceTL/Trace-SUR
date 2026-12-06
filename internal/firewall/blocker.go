@@ -340,8 +340,8 @@ func (m *Manager) BlockSSH(target, reason string, sshPort int, durationSec int64
 	if sshPort == settings.Port {
 		return nil, errors.New("安全保护：禁止将面板端口设为 SSH 封禁端口")
 	}
-	// Mandatory anti-lockout time cap: 15 min ~ 24 hours max (supports 15m -> 2h -> 24h tiered recidive bans, never permanent)
-	if durationSec <= 0 || durationSec > 86400 {
+	// Mandatory anti-lockout time cap: 15 min ~ 7 days max (supports 15m -> 2h -> 24h -> 7d tiered recidive bans, never permanent)
+	if durationSec <= 0 || durationSec > 7*86400 {
 		durationSec = 900
 	}
 

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -33,7 +34,7 @@ import (
 	"trace-panel/internal/updater"
 )
 
-const PanelVersion = "2.3.2"
+const PanelVersion = "2.4.0"
 
 type Server struct {
 	store     *storage.Engine
@@ -153,7 +154,38 @@ func (s *Server) hasEntranceAccess(r *http.Request) bool {
 	return false
 }
 
-func checkCSRF(r *http.Request) bool {
+func isHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+func extractHostOnly(hostport string) string {
+	h := strings.TrimSpace(hostport)
+	if h == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		return strings.Trim(strings.ToLower(host), "[]")
+	}
+	return strings.Trim(strings.ToLower(h), "[]")
+}
+
+func sanitizeDomainInput(raw string) string {
+	d := strings.TrimSpace(raw)
+	d = strings.TrimPrefix(d, "https://")
+	d = strings.TrimPrefix(d, "http://")
+	if idx := strings.IndexByte(d, '/'); idx >= 0 {
+		d = d[:idx]
+	}
+	return extractHostOnly(d)
+}
+
+func checkCSRF(r *http.Request, panelDomain string) bool {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
 		return true
 	}
@@ -162,7 +194,14 @@ func checkCSRF(r *http.Request) bool {
 	}
 	if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" && orig != "null" {
 		u, err := url.Parse(orig)
-		if err != nil || (r.Host != "" && !strings.EqualFold(u.Host, r.Host)) {
+		if err != nil {
+			return false
+		}
+		origHost := extractHostOnly(u.Host)
+		reqHost := extractHostOnly(r.Host)
+		hostMatch := r.Host == "" || strings.EqualFold(u.Host, r.Host) || (origHost != "" && strings.EqualFold(origHost, reqHost))
+		domainMatch := panelDomain != "" && origHost != "" && strings.EqualFold(origHost, strings.TrimSpace(panelDomain))
+		if !hostMatch && !domainMatch {
 			return false
 		}
 	}
@@ -184,7 +223,7 @@ func (s *Server) authRequired(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "登录会话已失效，请重新登录")
 			return
 		}
-		if !checkCSRF(r) {
+		if !checkCSRF(r, s.store.GetSettings().PanelDomain) {
 			writeError(w, http.StatusForbidden, "安全拦截：跨站请求伪造 (CSRF) 校验未通过")
 			return
 		}
@@ -247,10 +286,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/security/ssh-policy", s.authRequired(s.handleSSHPolicyUpdate))
 	mux.HandleFunc("GET /api/v1/security/webshells", s.authRequired(s.handleListWebshells))
 	mux.HandleFunc("POST /api/v1/security/webshells/scan", s.authRequired(s.handleRunWebshellScan))
+	mux.HandleFunc("GET /api/v1/security/quarantine", s.authRequired(s.handleListQuarantine))
+	mux.HandleFunc("POST /api/v1/security/quarantine/isolate", s.authRequired(s.handleIsolateFile))
+	mux.HandleFunc("POST /api/v1/security/quarantine/restore", s.authRequired(s.handleRestoreQuarantine))
+	mux.HandleFunc("DELETE /api/v1/security/quarantine", s.authRequired(s.handleDeleteQuarantine))
+	mux.HandleFunc("POST /api/v1/security/quarantine/whitelist", s.authRequired(s.handleAddFileWhitelist))
+	mux.HandleFunc("DELETE /api/v1/security/quarantine/whitelist", s.authRequired(s.handleRemoveFileWhitelist))
 	mux.HandleFunc("GET /api/v1/security/audit-logs", s.authRequired(s.handleListAuditLogs))
 	mux.HandleFunc("GET /api/v1/baota/status", s.authRequired(s.handleBaotaStatus))
 	mux.HandleFunc("POST /api/v1/baota/cdn-realip", s.authRequired(s.handleBaotaCDNRealIP))
 	mux.HandleFunc("POST /api/v1/baota/emergency-limit", s.authRequired(s.handleBaotaEmergencyLimit))
+	mux.HandleFunc("POST /api/v1/baota/panel-proxy", s.authRequired(s.handleBaotaPanelProxy))
 
 	// Firewall IP Blocker
 	mux.HandleFunc("GET /api/v1/firewall/blocks", s.authRequired(s.handleListBlocks))
@@ -269,7 +315,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/settings", s.authRequired(s.handleUpdateSettings))
 	mux.HandleFunc("POST /api/v1/settings/tls-selfsign", s.authRequired(s.handleGenerateSelfSignedTLS))
 	mux.HandleFunc("POST /api/v1/settings/smtp-test", s.authRequired(s.handleTestSMTP))
+	mux.HandleFunc("POST /api/v1/settings/smtp-alert-test", s.authRequired(s.handleTestSMTPAlert))
 	mux.HandleFunc("POST /api/v1/settings/webhook-test", s.authRequired(s.handleTestWebhook))
+	mux.HandleFunc("GET /api/v1/settings/backup", s.authRequired(s.handleExportBackup))
+	mux.HandleFunc("POST /api/v1/settings/restore", s.authRequired(s.handleRestoreBackup))
 	mux.HandleFunc("GET /api/v1/system/status", s.authRequired(s.handleSystemStatus))
 	mux.HandleFunc("GET /api/v1/system/update/check", s.authRequired(s.handleCheckUpdate))
 	mux.HandleFunc("POST /api/v1/system/update/apply", s.authRequired(s.handleApplyUpdate))
@@ -292,6 +341,7 @@ func (s *Server) Handler() http.Handler {
 				Value:    tok,
 				Path:     "/",
 				HttpOnly: true,
+				Secure:   isHTTPSRequest(r),
 				SameSite: http.SameSiteLaxMode,
 				MaxAge:   86400 * 30,
 			})
@@ -330,7 +380,32 @@ code{background:#F1F3F4;padding:2px 6px;border-radius:4px;color:#202124}</style>
 		_, _ = w.Write(indexBytes)
 	})
 
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		settings := s.store.GetSettings()
+		bound := sanitizeDomainInput(settings.PanelDomain)
+		if bound != "" && settings.BlockDirectIP && !strings.HasPrefix(r.URL.Path, "/api/v1/agent/ingest") {
+			reqHost := extractHostOnly(r.Host)
+			allowed := reqHost == "127.0.0.1" || reqHost == "localhost" || reqHost == "::1" || strings.EqualFold(reqHost, bound)
+			if !allowed {
+				if strings.HasPrefix(r.URL.Path, "/api/") {
+					writeError(w, http.StatusForbidden, "面板已启用域名绑定保护，禁止通过裸 IP 或未授权域名访问（如需应急解除请在 SSH 执行 trace domain-off）")
+					return
+				}
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>403 Forbidden</title>
+<style>body{font-family:'Google Sans',-apple-system,sans-serif;background:#F8F9FA;color:#202124;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
+.box{background:#fff;border:1px solid #DADCE0;border-radius:16px;padding:36px 44px;max-width:460px;text-align:center}
+.code{font-size:13px;font-weight:600;color:#C5221F;background:#FCE8E6;display:inline-block;padding:4px 12px;border-radius:999px;margin-bottom:14px}
+h2{margin:0 0 10px;font-size:20px;font-weight:600}p{margin:0;color:#5F6368;font-size:14px;line-height:1.6}
+code{background:#F1F3F4;padding:2px 6px;border-radius:4px;color:#202124}</style></head>
+<body><div class="box"><div class="code">域名访问保护已开启</div><h2>请通过已绑定的面板域名访问</h2>
+<p>当前面板已禁止裸 IP 直连。如需应急恢复 IP 访问，请在服务器 SSH 执行 <code>trace domain-off</code> 命令。</p></div></body></html>`))
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // ==================== Handlers ====================
@@ -351,6 +426,8 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"username":        user,
 		"entrance_passed": s.hasEntranceAccess(r),
 		"auto_refresh":    settings.GlobalFilter.AutoRefreshSec,
+		"panel_domain":    settings.PanelDomain,
+		"block_direct_ip": settings.BlockDirectIP,
 		"baota":           btEnv,
 	})
 }
@@ -412,7 +489,7 @@ func (s *Server) handleInitialSetup(w http.ResponseWriter, r *http.Request) {
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   r.TLS != nil,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   7 * 86400,
 	})
@@ -483,7 +560,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   r.TLS != nil,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   7 * 86400,
 	})
@@ -1174,10 +1251,22 @@ func (s *Server) handleBaotaStatus(w http.ResponseWriter, _ *http.Request) {
 		directCDN = s.sec.DirectCDNHits()
 	}
 	env := baota.DetectEnv(settings.BaotaCompatMode, directCDN)
+	domain := settings.PanelDomain
+	if domain == "" {
+		domain = "panel.example.com"
+	}
+	port := settings.Port
+	if port <= 0 {
+		port = 9098
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"env":                     env,
-		"snippet":                 baota.BuildCDNRealIPSnippet(settings.CustomCDNBlocks),
-		"emergency_limit_snippet": baota.BuildEmergencyLimitSnippet(40),
+		"env":                        env,
+		"snippet":                    baota.BuildCDNRealIPSnippet(settings.CustomCDNBlocks),
+		"apache_cdn_snippet":         baota.BuildApacheCDNRealIPSnippet(settings.CustomCDNBlocks),
+		"emergency_limit_snippet":    baota.BuildEmergencyLimitSnippet(40),
+		"apache_emergency_snippet":   baota.BuildApacheEmergencyLimitSnippet(),
+		"nginx_panel_proxy_snippet":  baota.BuildNginxPanelProxySnippet(domain, port, settings.EnableHTTPS, "", ""),
+		"apache_panel_proxy_snippet": baota.BuildApachePanelProxySnippet(domain, port, settings.EnableHTTPS, "", ""),
 	})
 }
 
@@ -1194,8 +1283,44 @@ func (s *Server) handleBaotaEmergencyLimit(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.audit(r, "baota_emergency_limit", baota.TraceEmergencyLimitConf, fmt.Sprintf("宝塔并发连接护盾: enable=%v per_ip=%d", req.Enable, req.PerIPConn), true)
+	s.audit(r, "baota_emergency_limit", baota.TraceEmergencyLimitConf, fmt.Sprintf("Web 并发连接护盾: enable=%v per_ip=%d", req.Enable, req.PerIPConn), true)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": req.Enable})
+}
+
+func (s *Server) handleBaotaPanelProxy(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enable  bool   `json:"enable"`
+		Domain  string `json:"domain"`
+		SSLCert string `json:"ssl_cert"`
+		SSLKey  string `json:"ssl_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数格式错误")
+		return
+	}
+	cur := s.store.GetSettings()
+	domain := sanitizeDomainInput(req.Domain)
+	if domain == "" {
+		domain = sanitizeDomainInput(cur.PanelDomain)
+	}
+	port := cur.Port
+	if port <= 0 {
+		port = 9098
+	}
+	if err := baota.ApplyPanelDomainProxy(req.Enable, domain, port, cur.EnableHTTPS, req.SSLCert, req.SSLKey); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Enable && domain != "" {
+		cur.PanelDomain = domain
+		_ = s.store.SaveSettings(cur)
+	}
+	s.audit(r, "panel_domain_proxy", domain, fmt.Sprintf("面板域名反向代理: enable=%v", req.Enable), true)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"enabled": req.Enable,
+		"domain":  domain,
+	})
 }
 
 func (s *Server) handleGetCloudRules(w http.ResponseWriter, _ *http.Request) {
@@ -1322,11 +1447,123 @@ func (s *Server) handleRunWebshellScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.audit(r, "webshell_scan", "/www/wwwroot", fmt.Sprintf("只读扫描 %d 个脚本文件，发现 %d 个可疑后门", scanned, len(findings)), true)
+	s.audit(r, "webshell_scan", "webroots", fmt.Sprintf("扫描 %d 个脚本文件，发现 %d 个风险文件", scanned, len(findings)), true)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items":         findings,
 		"scanned_files": scanned,
 	})
+}
+
+func (s *Server) handleListQuarantine(w http.ResponseWriter, _ *http.Request) {
+	items := s.store.ListQuarantineRecords()
+	wl := s.store.ListFileWhitelist()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":       items,
+		"whitelist":   wl,
+		"total_bytes": s.store.TotalQuarantineBytes(),
+	})
+}
+
+func (s *Server) handleIsolateFile(w http.ResponseWriter, r *http.Request) {
+	if s.sec == nil {
+		writeError(w, http.StatusInternalServerError, "安全引擎未就绪")
+		return
+	}
+	var req struct {
+		FilePath string `json:"file_path"`
+		RuleName string `json:"rule_name"`
+		Severity string `json:"severity"`
+		Snippet  string `json:"snippet"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.FilePath) == "" {
+		writeError(w, http.StatusBadRequest, "请提供待隔离的文件路径")
+		return
+	}
+	if req.RuleName == "" {
+		req.RuleName = "管理员手动隔离"
+	}
+	if req.Severity == "" {
+		req.Severity = "high"
+	}
+	rec, err := s.sec.QuarantineFile(req.FilePath, req.RuleName, req.Severity, req.Snippet, false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.audit(r, "quarantine_isolate", req.FilePath, "手动将风险文件移入服务器隔离库: "+rec.ID, true)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "record": rec})
+}
+
+func (s *Server) handleRestoreQuarantine(w http.ResponseWriter, r *http.Request) {
+	if s.sec == nil {
+		writeError(w, http.StatusInternalServerError, "安全引擎未就绪")
+		return
+	}
+	var req struct {
+		ID             string `json:"id"`
+		TrustWhitelist bool   `json:"trust_whitelist"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.ID) == "" {
+		writeError(w, http.StatusBadRequest, "缺少隔离记录 ID")
+		return
+	}
+	rec, err := s.sec.RestoreQuarantinedFile(req.ID, req.TrustWhitelist)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.audit(r, "quarantine_restore", rec.OrigPath, fmt.Sprintf("从隔离库原位恢复文件 (加白=%v)", req.TrustWhitelist), true)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "record": rec})
+}
+
+func (s *Server) handleDeleteQuarantine(w http.ResponseWriter, r *http.Request) {
+	if s.sec == nil {
+		writeError(w, http.StatusInternalServerError, "安全引擎未就绪")
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "缺少隔离记录 ID")
+		return
+	}
+	if err := s.sec.DeleteQuarantinedFile(id); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.audit(r, "quarantine_delete", id, "彻底删除已隔离木马副本", true)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAddFileWhitelist(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		MatchType string `json:"match_type"`
+		Value     string `json:"value"`
+		Remark    string `json:"remark"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数格式错误")
+		return
+	}
+	entry, err := s.store.AddFileWhitelist(req.MatchType, req.Value, req.Remark)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.audit(r, "file_whitelist_add", entry.Value, "添加木马扫描信任白名单 ("+entry.MatchType+")", true)
+	writeJSON(w, http.StatusOK, entry)
+}
+
+func (s *Server) handleRemoveFileWhitelist(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "缺少文件白名单 ID")
+		return
+	}
+	if err := s.store.RemoveFileWhitelist(id); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
@@ -1540,6 +1777,8 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	cur.BrandName = "Trace"
 	cur.BaotaCompatMode = incoming.BaotaCompatMode
 	cur.BindLocalOnly = incoming.BindLocalOnly
+	cur.PanelDomain = sanitizeDomainInput(incoming.PanelDomain)
+	cur.BlockDirectIP = incoming.BlockDirectIP && cur.PanelDomain != ""
 	cur.CustomCDNBlocks = incoming.CustomCDNBlocks
 	cur.GlobalFilter = incoming.GlobalFilter
 	cur.WhitelistIPs = incoming.WhitelistIPs
@@ -1553,6 +1792,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	cur.Update.Proxy = strings.TrimSpace(incoming.Update.Proxy)
 	if cur.Security.DefendedRegion == "" {
 		cur.Security.DefendedRegion = "北京"
+	}
+	if cur.Security.BanScoreThreshold < 3 {
+		cur.Security.BanScoreThreshold = 10
 	}
 	if incoming.Port >= 80 && incoming.Port <= 65535 {
 		cur.Port = incoming.Port
@@ -1586,6 +1828,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			Value:    computeEntranceToken(cur.SecurityEntrance, cur.JWTSecret),
 			Path:     "/",
 			HttpOnly: true,
+			Secure:   isHTTPSRequest(r),
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   86400 * 30,
 		})
@@ -1613,6 +1856,158 @@ func (s *Server) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleTestSMTPAlert(w http.ResponseWriter, r *http.Request) {
+	var cfg model.SMTPConfig
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeError(w, http.StatusBadRequest, "SMTP 参数无效")
+		return
+	}
+	toList := cfg.AlertToEmails
+	if len(toList) == 0 {
+		toList = cfg.ToEmails
+	}
+	if len(toList) == 0 {
+		writeError(w, http.StatusBadRequest, "请先填写安全警报收件邮箱或默认收件邮箱")
+		return
+	}
+	htmlBody := notify.BuildSecurityAlertHTML(
+		"安全警报邮件通道连通性测试",
+		"- 测试状态: 邮件警报推送通道连接正常\n- 覆盖事件: 木马检测与隔离、评分自动封禁、SSH 暴力破解、站点宕机或篡改、SSL 证书到期\n- 防轰炸保护: 同类事件冷却窗口 + 每小时上限限流已启用",
+	)
+	if err := notify.SendRawHTMLEmail(cfg, toList, "[Trace 安全警报测试] 邮件通知通道正常", htmlBody); err != nil {
+		writeError(w, http.StatusBadRequest, "发送失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+type panelConfigBackup struct {
+	Version       string                     `json:"version"`
+	ExportedAt    string                     `json:"exported_at"`
+	Settings      model.PanelSettings        `json:"settings"`
+	Sites         []model.Site               `json:"sites"`
+	Whitelist     []model.WhitelistEntry     `json:"whitelist"`
+	CustomRules   []model.CustomDefenseRule  `json:"custom_rules"`
+	FileWhitelist []model.FileWhitelistEntry `json:"file_whitelist"`
+}
+
+func (s *Server) handleExportBackup(w http.ResponseWriter, r *http.Request) {
+	cfg := s.store.GetSettings()
+	// Strip sensitive credentials from exported backup
+	cfg.PasswordHash = ""
+	cfg.JWTSecret = ""
+	cfg.TOTPSecret = ""
+	cfg.AgentToken = ""
+	sites, _ := s.store.ListSites()
+	wl, _ := s.store.ListWhitelistEntries("")
+	rules, _ := s.store.ListCustomRules()
+	fwl := s.store.ListFileWhitelist()
+
+	bundle := panelConfigBackup{
+		Version:       PanelVersion,
+		ExportedAt:    time.Now().Format(time.RFC3339),
+		Settings:      cfg,
+		Sites:         sites,
+		Whitelist:     wl,
+		CustomRules:   rules,
+		FileWhitelist: fwl,
+	}
+	s.audit(r, "config_backup_export", "panel_config", "导出了面板配置与防御规则 JSON 备份", true)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"trace-backup-%s.json\"", time.Now().Format("20060102-150405")))
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(bundle)
+}
+
+func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+	var bundle panelConfigBackup
+	if err := json.NewDecoder(r.Body).Decode(&bundle); err != nil {
+		writeError(w, http.StatusBadRequest, "备份文件 JSON 格式无效: "+err.Error())
+		return
+	}
+	if bundle.Version == "" {
+		writeError(w, http.StatusBadRequest, "无效的 Trace 备份文件（缺少版本标识）")
+		return
+	}
+	cur := s.store.GetSettings()
+	// Restore non-credential settings while preserving admin credentials, JWT/TOTP secrets, and official update repo
+	restored := bundle.Settings
+	restored.BrandName = "Trace"
+	restored.AdminUser = cur.AdminUser
+	restored.PasswordHash = cur.PasswordHash
+	restored.JWTSecret = cur.JWTSecret
+	restored.TOTPSecret = cur.TOTPSecret
+	restored.TOTPEnabled = cur.TOTPEnabled
+	restored.AgentToken = cur.AgentToken
+	restored.Initialized = cur.Initialized
+	restored.Update.Repo = updater.DefaultRepo
+	if restored.Port < 80 || restored.Port > 65535 {
+		restored.Port = cur.Port
+	}
+	restored.PanelDomain = sanitizeDomainInput(restored.PanelDomain)
+	if restored.PanelDomain == "" {
+		restored.BlockDirectIP = false
+	}
+	if err := s.store.SaveSettings(restored); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	restoredSites := 0
+	for _, site := range bundle.Sites {
+		if site.Name == "" || site.AccessLogPath == "" {
+			continue
+		}
+		if err := storage.ValidateSafeLogPath(site.AccessLogPath); err != nil {
+			continue
+		}
+		if site.ErrorLogPath != "" {
+			if err := storage.ValidateSafeLogPath(site.ErrorLogPath); err != nil {
+				continue
+			}
+		}
+		if err := s.store.SaveSite(site); err == nil {
+			restoredSites++
+		}
+	}
+	restoredWL := 0
+	for _, wle := range bundle.Whitelist {
+		if _, err := s.store.AddWhitelistEntry(wle.Type, wle.Value, wle.Remark, wle.Source); err == nil {
+			restoredWL++
+		}
+	}
+	restoredRules := 0
+	for _, rule := range bundle.CustomRules {
+		if rule.Name == "" || rule.Pattern == "" {
+			continue
+		}
+		if _, err := s.store.SaveCustomRule(rule); err == nil {
+			restoredRules++
+		}
+	}
+	restoredFWL := 0
+	for _, f := range bundle.FileWhitelist {
+		if _, err := s.store.AddFileWhitelist(f.MatchType, f.Value, f.Remark); err == nil {
+			restoredFWL++
+		}
+	}
+	if s.collector != nil {
+		s.collector.SyncSites()
+	}
+	if s.sec != nil {
+		s.sec.ReloadRulesAndWhitelist()
+	}
+	s.audit(r, "config_backup_restore", bundle.Version, fmt.Sprintf("导入恢复配置成功: 站点=%d 白名单=%d 规则=%d 文件白名单=%d", restoredSites, restoredWL, restoredRules, restoredFWL), true)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"sites":          restoredSites,
+		"whitelist":      restoredWL,
+		"custom_rules":   restoredRules,
+		"file_whitelist": restoredFWL,
+	})
 }
 
 func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {

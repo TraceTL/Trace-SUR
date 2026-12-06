@@ -123,6 +123,8 @@ if [[ -d "/www/server/panel" ]] || [[ -f "/etc/init.d/bt" ]]; then
     PANEL_PORT="9099"
   fi
   echo -e "${YELLOW}[宝塔兼容] 检测到服务器已安装宝塔面板 (端口: ${BT_PORT})，已自动开启宝塔零冲突兼容模式！${NC}"
+else
+  echo -e "${BLUE}[环境识别] 未检测到宝塔面板，已自动启用原生 Linux (Nginx / Apache) 适配模式${NC}"
 fi
 
 TMP_DIR="$(mktemp -d)"
@@ -276,6 +278,8 @@ echo -e "${GREEN}🎉 恭喜！Trace 网站监控与安全分析面板安装并�
 echo -e "${YELLOW}💡 运维提示:${NC}"
 if [[ "${BT_DETECTED}" == "1" ]]; then
   echo -e "   - ${GREEN}[宝塔兼容模式已激活]${NC} 请在「宝塔面板 -> 安全」及云厂商安全组放行 TCP 端口: ${GREEN}${ACTUAL_PORT}${NC}"
+else
+  echo -e "   - ${GREEN}[原生 Linux 模式]${NC} 已自动适配本机 Nginx / Apache 环境，请在云厂商安全组放行 TCP 端口: ${GREEN}${ACTUAL_PORT}${NC}"
 fi
 echo -e "   - 首次安装请使用浏览器打开上方「安全入口地址」，按页面向导创建你的管理员账号与密码"
 echo -e "   - 在 SSH 终端任意位置输入 ${GREEN}trace${NC} 打开面板管理菜单，输入 ${GREEN}trace update${NC} 一键在线平滑升级"

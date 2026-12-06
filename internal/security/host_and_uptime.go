@@ -208,14 +208,13 @@ func (e *Engine) RunUptimeInspection() []model.SiteHealthStatus {
 		st := probeSiteHealth(s.ID, s.Name, domain, s.SSL, keywords)
 		results = append(results, st)
 
-		if !st.Reachable && settings.Webhook.On5xxSpike {
-			e.webhook.NotifyIfAllowed(
-				settings.Webhook,
-				"uptime_down_"+domain,
-				"⚠️ 托管网站可用性巡检异常告警",
-				fmt.Sprintf("- **站点域名**: `%s`\n- **探测地址**: `%s`\n- **HTTP 状态**: `%d`\n- **异常原因**: %s",
-					domain, st.ProbeURL, st.StatusCode, st.Error),
-			)
+		if !st.Reachable {
+			downBody := fmt.Sprintf("- **站点域名**: `%s`\n- **探测地址**: `%s`\n- **HTTP 状态**: `%d`\n- **异常原因**: %s",
+				domain, st.ProbeURL, st.StatusCode, st.Error)
+			if settings.Webhook.On5xxSpike {
+				e.webhook.NotifyIfAllowed(settings.Webhook, "uptime_down_"+domain, "托管网站可用性巡检异常告警", downBody)
+			}
+			e.webhook.NotifySecurityEmail(settings.SMTP, "uptime_tamper", "email_down_"+domain, "站点可用性异常告警", downBody)
 		}
 		if st.TamperDetected {
 			_ = e.store.RecordSecurityEvent(model.SecurityEvent{
@@ -237,15 +236,12 @@ func (e *Engine) RunUptimeInspection() []model.SiteHealthStatus {
 				PayloadSnippet: fmt.Sprintf("检测到首页存在敏感/暗链特征词: [%s]，请立即排查网站源码！", st.TamperKeyword),
 				HitCount:       1,
 			})
+			tamperBody := fmt.Sprintf("- **站点域名**: `%s`\n- **命中暗链/敏感词**: `%s`\n- **建议处置**: 请立即登录服务器检查站点首页及模板文件",
+				domain, st.TamperKeyword)
 			if settings.Webhook.OnWebVuln {
-				e.webhook.NotifyIfAllowed(
-					settings.Webhook,
-					"tamper_"+domain,
-					"🚨 高危告警：疑似网站首页被篡改植入暗链",
-					fmt.Sprintf("- **站点域名**: `%s`\n- **命中暗链/敏感词**: `%s`\n- **建议处置**: 请立即登录服务器检查站点首页及模板文件！",
-						domain, st.TamperKeyword),
-				)
+				e.webhook.NotifyIfAllowed(settings.Webhook, "tamper_"+domain, "高危告警：疑似网站首页被篡改植入暗链", tamperBody)
 			}
+			e.webhook.NotifySecurityEmail(settings.SMTP, "uptime_tamper", "email_tamper_"+domain, "首页暗链篡改告警", tamperBody)
 		}
 	}
 

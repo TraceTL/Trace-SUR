@@ -436,14 +436,13 @@ func (e *Engine) processSSHLogLine(line string, failCounts map[string]int, windo
 		HitCount:       1,
 	})
 
-	if banned && settings.Webhook.OnSSHBrute {
-		e.webhook.NotifyIfAllowed(
-			settings.Webhook,
-			"ssh_"+ip,
-			"服务器 SSH 暴力破解已自动联动拦截",
-			fmt.Sprintf("- **攻击源 IP**: `%s` (%s %s %s)\n- **尝试爆破账号**: `%s`\n- **累计失败次数**: %d 次\n- **处置动作**: %s",
-				ip, geo.Country, geo.Province, geo.ISP, user, cnt, actionNote),
-		)
+	if banned {
+		sshBody := fmt.Sprintf("- **攻击源 IP**: `%s` (%s %s %s)\n- **尝试爆破账号**: `%s`\n- **累计失败次数**: %d 次\n- **处置动作**: %s",
+			ip, geo.Country, geo.Province, geo.ISP, user, cnt, actionNote)
+		if settings.Webhook.OnSSHBrute {
+			e.webhook.NotifyIfAllowed(settings.Webhook, "ssh_"+ip, "服务器 SSH 暴力破解已自动联动拦截", sshBody)
+		}
+		e.webhook.NotifySecurityEmail(settings.SMTP, "ssh_brute", "email_ssh_"+ip, "SSH 暴力破解自动封禁告警", sshBody)
 	}
 }
 
@@ -496,14 +495,13 @@ func (e *Engine) RunSSLInspection() []model.SSLCertStatus {
 		status := inspectDomainTLS(s.ID, s.Name, domain, warnDays)
 		results = append(results, status)
 
-		if status.Valid && status.DaysRemaining <= warnDays && settings.Webhook.OnSSLExpiry {
-			e.webhook.NotifyIfAllowed(
-				settings.Webhook,
-				"ssl_"+domain,
-				"网站 SSL 证书即将到期预警",
-				fmt.Sprintf("- **域名**: `%s`\n- **签发机构**: %s\n- **剩余有效天数**: **%d 天**\n- **到期时间**: %s",
-					domain, status.Issuer, status.DaysRemaining, time.Unix(status.NotAfter, 0).Format("2006-01-02 15:04")),
-			)
+		if status.Valid && status.DaysRemaining <= warnDays {
+			sslBody := fmt.Sprintf("- **域名**: `%s`\n- **签发机构**: %s\n- **剩余有效天数**: **%d 天**\n- **到期时间**: %s",
+				domain, status.Issuer, status.DaysRemaining, time.Unix(status.NotAfter, 0).Format("2006-01-02 15:04"))
+			if settings.Webhook.OnSSLExpiry {
+				e.webhook.NotifyIfAllowed(settings.Webhook, "ssl_"+domain, "网站 SSL 证书即将到期预警", sslBody)
+			}
+			e.webhook.NotifySecurityEmail(settings.SMTP, "ssl_expiry", "email_ssl_"+domain, "SSL 证书临期预警", sslBody)
 		}
 	}
 

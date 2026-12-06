@@ -123,17 +123,22 @@ func getRequestClientIP(r *http.Request) string {
 	}
 	peerIP := net.ParseIP(strings.Trim(host, "[]"))
 
-	// Only trust X-Forwarded-For / X-Real-IP when the direct peer is loopback or a local reverse proxy
-	if peerIP != nil && (peerIP.IsLoopback() || peerIP.IsPrivate()) {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			first := strings.TrimSpace(strings.Split(xff, ",")[0])
-			if parsed := net.ParseIP(first); parsed != nil {
-				return parsed.String()
-			}
-		}
+	// Strictly trust proxy headers ONLY from local loopback (127.0.0.1 / ::1) reverse proxies (Nginx/Apache).
+	// Prefer X-Real-IP (overwritten by local proxy from $remote_addr), else rightmost non-loopback X-Forwarded-For hop
+	// so external clients cannot spoof X-Forwarded-For to bypass login rate limits or poison admin anti-lockout IP.
+	if peerIP != nil && peerIP.IsLoopback() {
 		if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
 			if parsed := net.ParseIP(xrip); parsed != nil {
 				return parsed.String()
+			}
+		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				if parsed := net.ParseIP(cand); parsed != nil && !parsed.IsLoopback() {
+					return parsed.String()
+				}
 			}
 		}
 	}

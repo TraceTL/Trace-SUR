@@ -708,15 +708,15 @@ func (e *Engine) ListAdminAuditLogs(limit int) []model.AdminAuditEntry {
 
 // ==================== Tiered SSH Recidive Ban Strikes ====================
 
-// NextSSHBanStrike increments an attacker's 24h SSH strike counter and returns progressive ban duration:
-// Strike 1 -> 15 minutes (900s), Strike 2 -> 2 hours (7200s), Strike 3+ -> 24 hours (86400s).
+// NextSSHBanStrike increments an attacker's SSH strike counter and returns progressive ban duration:
+// Strike 1 -> 15m (900s), Strike 2 -> 2h (7200s), Strike 3 -> 24h (86400s), Strike 4+ -> 7d (604800s).
 func (e *Engine) NextSSHBanStrike(ip string) (int, int64) {
 	now := time.Now().Unix()
 	var strikes int
 	var lastTS int64
 	_ = e.statsDB.QueryRow(`SELECT strikes, last_ts FROM ssh_offense_history WHERE ip = ?`, ip).Scan(&strikes, &lastTS)
 
-	if now-lastTS > 86400 {
+	if now-lastTS > 7*86400 {
 		strikes = 0
 	}
 	strikes++
@@ -730,12 +730,42 @@ func (e *Engine) NextSSHBanStrike(ip string) (int, int64) {
 		return strikes, 15 * 60
 	case 2:
 		return strikes, 2 * 3600
-	default:
+	case 3:
 		return strikes, 24 * 3600
+	default:
+		return strikes, 7 * 86400
 	}
 }
 
-// ==================== WebShell Findings Persistence ====================
+// NextAutoBanStrike computes the unified 4-stage progressive auto-ban ladder (15m -> 2h -> 24h -> 7d, never permanent).
+func (e *Engine) NextAutoBanStrike(ip string) (int, int64) {
+	now := time.Now().Unix()
+	var strikes int
+	var lastTS int64
+	_ = e.statsDB.QueryRow(`SELECT strikes, last_ts FROM ip_offense_history WHERE ip = ?`, ip).Scan(&strikes, &lastTS)
+
+	if now-lastTS > 7*86400 {
+		strikes = 0
+	}
+	strikes++
+	_, _ = e.statsDB.Exec(
+		`INSERT INTO ip_offense_history (ip, strikes, last_ts) VALUES (?,?,?) ON CONFLICT(ip) DO UPDATE SET strikes=excluded.strikes, last_ts=excluded.last_ts`,
+		ip, strikes, now,
+	)
+
+	switch strikes {
+	case 1:
+		return strikes, 15 * 60
+	case 2:
+		return strikes, 2 * 3600
+	case 3:
+		return strikes, 24 * 3600
+	default:
+		return strikes, 7 * 86400
+	}
+}
+
+// ==================== WebShell Findings, Quarantine Vault & File Whitelist ====================
 
 func (e *Engine) SaveWebshellFinding(f model.WebshellFinding) error {
 	if f.ID == "" {
@@ -745,13 +775,17 @@ func (e *Engine) SaveWebshellFinding(f model.WebshellFinding) error {
 	if f.DetectedAt == 0 {
 		f.DetectedAt = time.Now().Unix()
 	}
+	if f.Status == "" {
+		f.Status = "active"
+	}
 	_, err := e.statsDB.Exec(`
-		INSERT INTO webshell_findings (id, file_path, rule_name, severity, snippet, mod_time, size_bytes, detected_at)
-		VALUES (?,?,?,?,?,?,?,?)
+		INSERT INTO webshell_findings (id, file_path, rule_name, severity, snippet, sha256, status, quarantine_id, mod_time, size_bytes, detected_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(file_path) DO UPDATE SET
 			rule_name=excluded.rule_name, severity=excluded.severity, snippet=excluded.snippet,
+			sha256=excluded.sha256, status=excluded.status, quarantine_id=excluded.quarantine_id,
 			mod_time=excluded.mod_time, size_bytes=excluded.size_bytes, detected_at=excluded.detected_at`,
-		f.ID, f.FilePath, f.RuleName, f.Severity, f.Snippet, f.ModTime, f.SizeBytes, f.DetectedAt,
+		f.ID, f.FilePath, f.RuleName, f.Severity, f.Snippet, f.SHA256, f.Status, f.QuarantineID, f.ModTime, f.SizeBytes, f.DetectedAt,
 	)
 	return err
 }
@@ -762,23 +796,30 @@ func (e *Engine) ReplaceWebshellFindings(list []model.WebshellFinding) {
 		return
 	}
 	defer tx.Rollback()
-	_, _ = tx.Exec(`DELETE FROM webshell_findings`)
+	_, _ = tx.Exec(`DELETE FROM webshell_findings WHERE status = 'active'`)
 	for _, f := range list {
 		if f.ID == "" {
 			h := sha1.Sum([]byte(f.FilePath))
 			f.ID = "ws_" + hex.EncodeToString(h[:6])
 		}
+		if f.Status == "" {
+			f.Status = "active"
+		}
 		_, _ = tx.Exec(`
-			INSERT INTO webshell_findings (id, file_path, rule_name, severity, snippet, mod_time, size_bytes, detected_at)
-			VALUES (?,?,?,?,?,?,?,?)`,
-			f.ID, f.FilePath, f.RuleName, f.Severity, f.Snippet, f.ModTime, f.SizeBytes, f.DetectedAt,
+			INSERT INTO webshell_findings (id, file_path, rule_name, severity, snippet, sha256, status, quarantine_id, mod_time, size_bytes, detected_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(file_path) DO UPDATE SET
+				rule_name=excluded.rule_name, severity=excluded.severity, snippet=excluded.snippet,
+				sha256=excluded.sha256, status=excluded.status, quarantine_id=excluded.quarantine_id,
+				mod_time=excluded.mod_time, size_bytes=excluded.size_bytes, detected_at=excluded.detected_at`,
+			f.ID, f.FilePath, f.RuleName, f.Severity, f.Snippet, f.SHA256, f.Status, f.QuarantineID, f.ModTime, f.SizeBytes, f.DetectedAt,
 		)
 	}
 	_ = tx.Commit()
 }
 
 func (e *Engine) ListWebshellFindings() []model.WebshellFinding {
-	rows, err := e.statsDB.Query(`SELECT id, file_path, rule_name, severity, snippet, mod_time, size_bytes, detected_at FROM webshell_findings ORDER BY detected_at DESC LIMIT 200`)
+	rows, err := e.statsDB.Query(`SELECT id, file_path, rule_name, severity, snippet, sha256, status, quarantine_id, mod_time, size_bytes, detected_at FROM webshell_findings ORDER BY detected_at DESC LIMIT 200`)
 	if err != nil {
 		return []model.WebshellFinding{}
 	}
@@ -787,7 +828,7 @@ func (e *Engine) ListWebshellFindings() []model.WebshellFinding {
 	var out []model.WebshellFinding
 	for rows.Next() {
 		var f model.WebshellFinding
-		if rows.Scan(&f.ID, &f.FilePath, &f.RuleName, &f.Severity, &f.Snippet, &f.ModTime, &f.SizeBytes, &f.DetectedAt) == nil {
+		if rows.Scan(&f.ID, &f.FilePath, &f.RuleName, &f.Severity, &f.Snippet, &f.SHA256, &f.Status, &f.QuarantineID, &f.ModTime, &f.SizeBytes, &f.DetectedAt) == nil {
 			out = append(out, f)
 		}
 	}
@@ -795,4 +836,140 @@ func (e *Engine) ListWebshellFindings() []model.WebshellFinding {
 		out = []model.WebshellFinding{}
 	}
 	return out
+}
+
+func (e *Engine) RemoveWebshellFindingByPath(filePath string) {
+	_, _ = e.statsDB.Exec(`DELETE FROM webshell_findings WHERE file_path = ?`, filePath)
+}
+
+func (e *Engine) SaveQuarantineRecord(rec model.QuarantineRecord) error {
+	autoInt := 0
+	if rec.AutoAction {
+		autoInt = 1
+	}
+	_, err := e.statsDB.Exec(`
+		INSERT INTO quarantine_files (id, orig_path, vault_path, sha256, file_mode, size_bytes, rule_name, severity, snippet, quarantined_at, status, auto_action)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET status=excluded.status, quarantined_at=excluded.quarantined_at`,
+		rec.ID, rec.OrigPath, rec.VaultPath, rec.SHA256, rec.FileMode, rec.SizeBytes, rec.RuleName, rec.Severity, rec.Snippet, rec.QuarantinedAt, rec.Status, autoInt,
+	)
+	return err
+}
+
+func (e *Engine) GetQuarantineRecord(id string) (*model.QuarantineRecord, bool) {
+	var rec model.QuarantineRecord
+	var autoInt int
+	err := e.statsDB.QueryRow(`SELECT id, orig_path, vault_path, sha256, file_mode, size_bytes, rule_name, severity, snippet, quarantined_at, status, auto_action FROM quarantine_files WHERE id = ?`, id).
+		Scan(&rec.ID, &rec.OrigPath, &rec.VaultPath, &rec.SHA256, &rec.FileMode, &rec.SizeBytes, &rec.RuleName, &rec.Severity, &rec.Snippet, &rec.QuarantinedAt, &rec.Status, &autoInt)
+	if err != nil {
+		return nil, false
+	}
+	rec.AutoAction = autoInt == 1
+	return &rec, true
+}
+
+func (e *Engine) UpdateQuarantineStatus(id, status string) error {
+	_, err := e.statsDB.Exec(`UPDATE quarantine_files SET status = ? WHERE id = ?`, status, id)
+	return err
+}
+
+func (e *Engine) DeleteQuarantineRecord(id string) error {
+	_, err := e.statsDB.Exec(`DELETE FROM quarantine_files WHERE id = ?`, id)
+	return err
+}
+
+func (e *Engine) ListQuarantineRecords() []model.QuarantineRecord {
+	rows, err := e.statsDB.Query(`SELECT id, orig_path, vault_path, sha256, file_mode, size_bytes, rule_name, severity, snippet, quarantined_at, status, auto_action FROM quarantine_files ORDER BY quarantined_at DESC LIMIT 200`)
+	if err != nil {
+		return []model.QuarantineRecord{}
+	}
+	defer rows.Close()
+	var out []model.QuarantineRecord
+	for rows.Next() {
+		var rec model.QuarantineRecord
+		var autoInt int
+		if rows.Scan(&rec.ID, &rec.OrigPath, &rec.VaultPath, &rec.SHA256, &rec.FileMode, &rec.SizeBytes, &rec.RuleName, &rec.Severity, &rec.Snippet, &rec.QuarantinedAt, &rec.Status, &autoInt) == nil {
+			rec.AutoAction = autoInt == 1
+			out = append(out, rec)
+		}
+	}
+	if out == nil {
+		out = []model.QuarantineRecord{}
+	}
+	return out
+}
+
+func (e *Engine) TotalQuarantineBytes() int64 {
+	var total int64
+	_ = e.statsDB.QueryRow(`SELECT COALESCE(SUM(size_bytes), 0) FROM quarantine_files WHERE status = 'quarantined'`).Scan(&total)
+	return total
+}
+
+func (e *Engine) AddFileWhitelist(matchType, value, remark string) (*model.FileWhitelistEntry, error) {
+	matchType = strings.ToLower(strings.TrimSpace(matchType))
+	if matchType != "sha256" {
+		matchType = "path"
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, fmt.Errorf("白名单值不能为空")
+	}
+	h := sha1.Sum([]byte(matchType + ":" + value))
+	entry := model.FileWhitelistEntry{
+		ID:        "fwl_" + hex.EncodeToString(h[:6]),
+		MatchType: matchType,
+		Value:     value,
+		Remark:    strings.TrimSpace(remark),
+		CreatedAt: time.Now().Unix(),
+	}
+	_, err := e.statsDB.Exec(`INSERT INTO webshell_whitelist (id, match_type, value, remark, created_at) VALUES (?,?,?,?,?) ON CONFLICT(value) DO UPDATE SET remark=excluded.remark`,
+		entry.ID, entry.MatchType, entry.Value, entry.Remark, entry.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	if matchType == "path" {
+		e.RemoveWebshellFindingByPath(value)
+	}
+	return &entry, nil
+}
+
+func (e *Engine) RemoveFileWhitelist(id string) error {
+	_, err := e.statsDB.Exec(`DELETE FROM webshell_whitelist WHERE id = ? OR value = ?`, id, id)
+	return err
+}
+
+func (e *Engine) ListFileWhitelist() []model.FileWhitelistEntry {
+	rows, err := e.statsDB.Query(`SELECT id, match_type, value, remark, created_at FROM webshell_whitelist ORDER BY created_at DESC LIMIT 200`)
+	if err != nil {
+		return []model.FileWhitelistEntry{}
+	}
+	defer rows.Close()
+	var out []model.FileWhitelistEntry
+	for rows.Next() {
+		var it model.FileWhitelistEntry
+		if rows.Scan(&it.ID, &it.MatchType, &it.Value, &it.Remark, &it.CreatedAt) == nil {
+			out = append(out, it)
+		}
+	}
+	if out == nil {
+		out = []model.FileWhitelistEntry{}
+	}
+	return out
+}
+
+func (e *Engine) IsFileWhitelisted(cleanPath, sha256Hex string) bool {
+	var cnt int
+	if cleanPath != "" {
+		_ = e.statsDB.QueryRow(`SELECT COUNT(1) FROM webshell_whitelist WHERE match_type = 'path' AND value = ?`, cleanPath).Scan(&cnt)
+		if cnt > 0 {
+			return true
+		}
+	}
+	if sha256Hex != "" {
+		_ = e.statsDB.QueryRow(`SELECT COUNT(1) FROM webshell_whitelist WHERE match_type = 'sha256' AND value = ?`, sha256Hex).Scan(&cnt)
+		if cnt > 0 {
+			return true
+		}
+	}
+	return false
 }

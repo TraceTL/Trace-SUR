@@ -18,6 +18,7 @@ import (
 	"trace-panel/internal/collector"
 	"trace-panel/internal/enricher"
 	"trace-panel/internal/firewall"
+	"trace-panel/internal/model"
 	"trace-panel/internal/notify"
 	"trace-panel/internal/report"
 	"trace-panel/internal/security"
@@ -524,20 +525,51 @@ func TestFullTracePanelEndToEnd(t *testing.T) {
 		t.Fatalf("expected admin audit logs to contain 2fa_enabled, got (%d): %s", wAudit.Code, wAudit.Body.String())
 	}
 
-	// (e) Read-Only WebShell Monitor: flags evil.php, ignores benign.php, NEVER deletes files
+	// (e) Graded WebShell Quarantine Vault: critical backdoor auto-quarantines & restores; high obfuscation alerts only
 	wsDir := t.TempDir()
 	benignFile := filepath.Join(wsDir, "index.php")
 	evilFile := filepath.Join(wsDir, "shell_backdoor.php")
+	obfFile := filepath.Join(wsDir, "encoded_plugin.php")
 	_ = os.WriteFile(benignFile, []byte("<?php echo 'Welcome to Trace'; ?>"), 0644)
 	_ = os.WriteFile(evilFile, []byte("<?php @eval($_POST['x']); ?>"), 0644)
+	_ = os.WriteFile(obfFile, []byte("<?php eval(gzinflate(base64_decode('eJxLTEoGAAJNASc='))); ?>"), 0644)
 
 	wsPayload, _ := json.Marshal(map[string]string{"extra_dir": wsDir})
 	wWS := authedReq("POST", "/api/v1/security/webshells/scan", string(wsPayload))
-	if wWS.Code != http.StatusOK || !strings.Contains(wWS.Body.String(), "shell_backdoor.php") || strings.Contains(wWS.Body.String(), "index.php") {
-		t.Fatalf("expected read-only webshell scan to detect shell_backdoor.php only, got (%d): %s", wWS.Code, wWS.Body.String())
+	if wWS.Code != http.StatusOK || !strings.Contains(wWS.Body.String(), "shell_backdoor.php") || !strings.Contains(wWS.Body.String(), "encoded_plugin.php") || strings.Contains(wWS.Body.String(), "index.php") {
+		t.Fatalf("expected graded webshell scan to detect shell_backdoor.php & encoded_plugin.php only, got (%d): %s", wWS.Code, wWS.Body.String())
 	}
-	if _, err := os.Stat(evilFile); err != nil {
-		t.Fatalf("read-only guarantee violated: webshell scanner deleted file %s!", evilFile)
+	// Critical backdoor MUST have been moved out of webroot into quarantine vault
+	if _, err := os.Stat(evilFile); !os.IsNotExist(err) {
+		t.Fatalf("expected critical shell_backdoor.php to be auto-quarantined out of webroot")
+	}
+	// High suspicious obfuscation MUST remain untouched (alert-only)
+	if _, err := os.Stat(obfFile); err != nil {
+		t.Fatalf("high-severity obfuscation file must NOT be auto-quarantined: %v", err)
+	}
+	// Verify quarantine list & 1-click original-path restore
+	wQList := authedReq("GET", "/api/v1/security/quarantine", "")
+	if wQList.Code != http.StatusOK || !strings.Contains(wQList.Body.String(), "shell_backdoor.php") {
+		t.Fatalf("expected GET /api/v1/security/quarantine to contain shell_backdoor.php, got (%d): %s", wQList.Code, wQList.Body.String())
+	}
+	var qResp struct {
+		Items []struct {
+			ID       string `json:"id"`
+			OrigPath string `json:"orig_path"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(wQList.Body.Bytes(), &qResp)
+	if len(qResp.Items) == 0 {
+		t.Fatalf("expected at least 1 quarantine record")
+	}
+	restoreBody, _ := json.Marshal(map[string]any{"id": qResp.Items[0].ID, "trust_whitelist": false})
+	wRestore := authedReq("POST", "/api/v1/security/quarantine/restore", string(restoreBody))
+	if wRestore.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/security/quarantine/restore failed (%d): %s", wRestore.Code, wRestore.Body.String())
+	}
+	restoredBytes, err := os.ReadFile(evilFile)
+	if err != nil || !strings.Contains(string(restoredBytes), "@eval($_POST['x'])") {
+		t.Fatalf("expected restored file at %s to match original content, err=%v", evilFile, err)
 	}
 
 	// 14. v2.3.1 Verification: ProjectDiscovery nuclei-templates (13.5k★) + OWASP CRS (3.4k★) Core Dictionaries & Zero-FP Guard
@@ -623,5 +655,114 @@ func TestFullTracePanelEndToEnd(t *testing.T) {
 	wUpdProg := authedReq("GET", "/api/v1/system/update/progress", "")
 	if wUpdProg.Code != http.StatusOK || !strings.Contains(wUpdProg.Body.String(), `"phase"`) {
 		t.Fatalf("GET /api/v1/system/update/progress failed (%d): %s", wUpdProg.Code, wUpdProg.Body.String())
+	}
+
+	// 15. v2.4.0 Verification: PHP Injection Defense, 10-Min Threat Score + 4-Stage Tiered Auto-Ban,
+	//     Panel Domain Lock, Config Backup/Restore, and Email Alert Cooldown & Cap
+	// (a) HTTP PHP injection defense (php://filter stream wrapper)
+	phpInjLine := `{"ts":` + nowStr + `.0,"ip":"198.51.100.250","port":57001,"host":"www.trace-cloud.cn","method":"GET","uri":"/index.php?page=php://filter/convert.base64-encode/resource=config.php","status":200,"bytes":256,"rt":0.01,"ua":"Mozilla/5.0"}`
+	if ent, ok := parser.ParseAccessLine("local", "site_demo_portal", "www.trace-cloud.cn", phpInjLine, rule, true); ok {
+		sec.InspectEntry(ent)
+	}
+	wPHP := authedReq("GET", "/api/v1/security/events?range=30d&ip=198.51.100.250", "")
+	if !strings.Contains(wPHP.Body.String(), "php_injection") {
+		t.Fatalf("expected php://filter payload to trigger php_injection, got: %s", wPHP.Body.String())
+	}
+
+	// (b) 4-Stage Tiered Auto-Ban ladder (15m -> 2h -> 24h -> 7d, NEVER permanent 0) + 10-min rolling score auto-ban
+	st1, du1 := store.NextAutoBanStrike("198.51.100.251")
+	st2, du2 := store.NextAutoBanStrike("198.51.100.251")
+	st3, du3 := store.NextAutoBanStrike("198.51.100.251")
+	st4, du4 := store.NextAutoBanStrike("198.51.100.251")
+	st5, du5 := store.NextAutoBanStrike("198.51.100.251")
+	if st1 != 1 || du1 != 900 || st2 != 2 || du2 != 7200 || st3 != 3 || du3 != 86400 || st4 != 4 || du4 != 604800 || st5 != 5 || du5 != 604800 {
+		t.Fatalf("expected 4-stage ladder (900,7200,86400,604800,604800), got (%d,%d),(%d,%d),(%d,%d),(%d,%d),(%d,%d)",
+			st1, du1, st2, du2, st3, du3, st4, du4, st5, du5)
+	}
+	// Trigger rolling threat score >= 10 pts with two PHP injection requests from 198.51.100.252 (auto_mitigate enabled)
+	curCfg := store.GetSettings()
+	curCfg.Security.AutoMitigate = true
+	curCfg.Security.BanScoreThreshold = 10
+	curCfg.Security.EnableTieredAutoBan = true
+	_ = store.SaveSettings(curCfg)
+	for i := 0; i < 2; i++ {
+		ln := `{"ts":` + nowStr + `.0,"ip":"198.51.100.252","port":57002,"host":"www.trace-cloud.cn","method":"GET","uri":"/api.php?f=php://input&a=allow_url_include=1","status":200,"bytes":128,"rt":0.01,"ua":"Mozilla/5.0"}`
+		if ent, ok := parser.ParseAccessLine("local", "site_demo_portal", "www.trace-cloud.cn", ln, rule, true); ok {
+			sec.InspectEntry(ent)
+		}
+	}
+	if !store.GetBlockedIPSet()["198.51.100.252"] {
+		t.Fatalf("expected 10-min rolling threat score >= 10 to auto-ban 198.51.100.252")
+	}
+
+	// (c) Panel Domain Lock (BlockDirectIP) middleware
+	domCfg := store.GetSettings()
+	domCfg.PanelDomain = "panel.trace-test.local"
+	domCfg.BlockDirectIP = true
+	_ = store.SaveSettings(domCfg)
+
+	reqRawIP := httptest.NewRequest("GET", "/api/v1/public/bootstrap", nil)
+	reqRawIP.Host = "198.51.100.88:9098"
+	wRawIP := httptest.NewRecorder()
+	handler.ServeHTTP(wRawIP, reqRawIP)
+	if wRawIP.Code != http.StatusForbidden {
+		t.Fatalf("expected direct IP host to be rejected with 403 when BlockDirectIP=true, got %d", wRawIP.Code)
+	}
+
+	reqBoundDom := httptest.NewRequest("GET", "/api/v1/public/bootstrap", nil)
+	reqBoundDom.Host = "panel.trace-test.local"
+	wBoundDom := httptest.NewRecorder()
+	handler.ServeHTTP(wBoundDom, reqBoundDom)
+	if wBoundDom.Code != http.StatusOK {
+		t.Fatalf("expected bound domain host to be allowed (200), got %d", wBoundDom.Code)
+	}
+
+	reqLoop := httptest.NewRequest("GET", "/api/v1/public/bootstrap", nil)
+	reqLoop.Host = "127.0.0.1:9098"
+	wLoop := httptest.NewRecorder()
+	handler.ServeHTTP(wLoop, reqLoop)
+	if wLoop.Code != http.StatusOK {
+		t.Fatalf("expected loopback host to remain allowed (200), got %d", wLoop.Code)
+	}
+
+	// Reset BlockDirectIP before running backup/restore test
+	domCfg.BlockDirectIP = false
+	_ = store.SaveSettings(domCfg)
+
+	// (d) Config Backup Export & Import Restore round-trip
+	wBackup := authedReq("GET", "/api/v1/settings/backup", "")
+	if wBackup.Code != http.StatusOK || !strings.Contains(wBackup.Body.String(), `"version": "2.4.0"`) {
+		t.Fatalf("GET /api/v1/settings/backup failed (%d): %s", wBackup.Code, wBackup.Body.String())
+	}
+	if strings.Contains(wBackup.Body.String(), store.GetSettings().JWTSecret) {
+		t.Fatalf("backup export MUST strip sensitive JWTSecret")
+	}
+	wRest := authedReq("POST", "/api/v1/settings/restore", wBackup.Body.String())
+	if wRest.Code != http.StatusOK || !strings.Contains(wRest.Body.String(), `"ok":true`) {
+		t.Fatalf("POST /api/v1/settings/restore failed (%d): %s", wRest.Code, wRest.Body.String())
+	}
+
+	// (e) Real-Time Email Security Alert cooldown & hourly cap verification
+	mailCfg := model.SMTPConfig{
+		Host:             "127.0.0.1",
+		Port:             1,
+		AlertEnabled:     true,
+		AlertToEmails:    []string{"sec@example.com"},
+		AlertCooldownSec: 600,
+		AlertMaxPerHour:  2,
+		AlertOnMalware:   true,
+	}
+	d := notify.NewDispatcher()
+	if !d.NotifySecurityEmail(mailCfg, "malware", "file_a", "Malware A", "- path: /a.php") {
+		t.Fatalf("expected first alert email to be allowed")
+	}
+	if d.NotifySecurityEmail(mailCfg, "malware", "file_a", "Malware A dup", "- path: /a.php") {
+		t.Fatalf("expected duplicate alert within 10-min cooldown to be suppressed")
+	}
+	if !d.NotifySecurityEmail(mailCfg, "malware", "file_b", "Malware B", "- path: /b.php") {
+		t.Fatalf("expected second distinct alert within hourly cap=2 to be allowed")
+	}
+	if d.NotifySecurityEmail(mailCfg, "malware", "file_c", "Malware C", "- path: /c.php") {
+		t.Fatalf("expected third alert exceeding hourly cap=2 to be suppressed")
 	}
 }

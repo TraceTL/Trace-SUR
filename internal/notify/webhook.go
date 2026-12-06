@@ -20,15 +20,18 @@ import (
 // Dispatcher delivers real-time security & availability alerts to Telegram, WeCom, DingTalk, and Feishu
 // with built-in per-topic cooldown deduplication to prevent alert storms.
 type Dispatcher struct {
-	client     *http.Client
-	mu         sync.Mutex
-	lastSentAt map[string]int64
+	client          *http.Client
+	mu              sync.Mutex
+	lastSentAt      map[string]int64
+	emailLastSentAt map[string]int64
+	emailHourLog    []int64
 }
 
 func NewDispatcher() *Dispatcher {
 	return &Dispatcher{
-		client:     &http.Client{Timeout: 10 * time.Second},
-		lastSentAt: make(map[string]int64),
+		client:          &http.Client{Timeout: 10 * time.Second},
+		lastSentAt:      make(map[string]int64),
+		emailLastSentAt: make(map[string]int64),
 	}
 }
 

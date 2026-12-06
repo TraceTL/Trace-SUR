@@ -129,10 +129,10 @@ export const SSLGuardPage: React.FC<{
           <div className="space-y-0.5">
             <div className="flex items-center gap-2">
               <HeartPulse className="w-4 h-4 text-gblue" />
-              <h2 className="text-base font-semibold text-gtext">托管网站主动探活与首页暗链篡改巡检</h2>
+              <h2 className="text-base font-semibold text-gtext">网站探活与暗链篡改检测</h2>
             </div>
             <p className="text-xs text-gmuted">
-              弥补纯日志监控盲区：后台每 3 分钟自动对源站发起 HTTP/HTTPS 拨测，检测站点宕机、TTFB 响应耗时及博彩/色情暗链植入
+              每 3 分钟自动对站点发起 HTTP/HTTPS 拨测，检测宕机、响应耗时及页面违规词篡改
             </p>
           </div>
           <button onClick={handleRescanUptime} disabled={scanningUptime} className="g-btn-primary !text-xs">
@@ -208,7 +208,7 @@ export const SSLGuardPage: React.FC<{
               <h2 className="text-base font-semibold text-gtext">托管网站 SSL / TLS 证书到期巡检中心</h2>
             </div>
             <p className="text-xs text-gmuted">
-              后台每 6 小时自动检测所有站点 HTTPS 证书链有效天数，低于预警阈值时自动通过 Webhook 机器人推送续签提醒
+              每 6 小时检测站点 HTTPS 证书剩余天数，临近到期自动通过 Webhook 与邮件预警
             </p>
           </div>
           <button onClick={handleRescanSSL} disabled={scanningSSL} className="g-btn-secondary !text-xs">
@@ -289,7 +289,7 @@ export const SSLGuardPage: React.FC<{
               </span>
             </div>
             <p className="text-xs text-gmuted">
-              全发行版双通道只读监听：<code className="font-mono">/var/log/auth.log</code>、<code className="font-mono">/var/log/secure</code> 及 <code className="font-mono">systemd-journald</code>，独立于 Web 封禁开关，无需人工盯守
+              自动监听 <code className="font-mono">/var/log/auth.log</code>、<code className="font-mono">/var/log/secure</code> 及 <code className="font-mono">systemd-journald</code>，独立触发 SSH 封禁
             </p>
           </div>
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-ggreen-tint text-ggreen text-xs font-medium">
@@ -329,7 +329,7 @@ export const SSLGuardPage: React.FC<{
                   onChange={(e) => setSshPolicy({ ...sshPolicy, ssh_tiered_ban: e.target.checked })}
                   className="rounded text-gblue"
                 />
-                <span>启用阶梯封禁（第 1 次 15 分钟 → 第 2 次 2 小时 → 第 3 次 24 小时，绝不永久误锁）</span>
+                <span>启用阶梯封禁（15 分钟 → 2 小时 → 24 小时 → 7 天，自动封禁永不永久误锁）</span>
               </label>
             </div>
 

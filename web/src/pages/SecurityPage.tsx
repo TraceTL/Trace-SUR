@@ -19,6 +19,9 @@ import {
   RefreshCw,
   CheckCircle2,
   AlertOctagon,
+  Archive,
+  RotateCcw,
+  Trash2,
 } from 'lucide-react';
 import chinaGeo from '../maps/china.json';
 import worldGeo from '../maps/world.json';
@@ -30,6 +33,7 @@ import {
 import {
   apiFetch,
   buildTimeQuery,
+  formatBytes,
   formatNumber,
   formatUnixTime,
   GOOGLE_PALETTE,
@@ -67,6 +71,9 @@ export const SecurityPage: React.FC<{
   const [catFilter, setCatFilter] = useState('all');
   const [webshells, setWebshells] = useState<any[]>([]);
   const [webshellDirs, setWebshellDirs] = useState<string[]>(['/www/wwwroot']);
+  const [quarantineItems, setQuarantineItems] = useState<any[]>([]);
+  const [fileWhitelist, setFileWhitelist] = useState<any[]>([]);
+  const [quarantineBytes, setQuarantineBytes] = useState(0);
   const [scanningWS, setScanningWS] = useState(false);
   const [syncingRules, setSyncingRules] = useState(false);
   const [togglingEmerg, setTogglingEmerg] = useState(false);
@@ -90,6 +97,92 @@ export const SecurityPage: React.FC<{
         if (res.dirs && res.dirs.length > 0) setWebshellDirs(res.dirs);
       })
       .catch(() => {});
+
+    apiFetch<{ items: any[]; whitelist: any[]; total_bytes: number }>('/api/v1/security/quarantine')
+      .then((res) => {
+        setQuarantineItems(res.items || []);
+        setFileWhitelist(res.whitelist || []);
+        setQuarantineBytes(res.total_bytes || 0);
+      })
+      .catch(() => {});
+  };
+
+  const handleIsolateFinding = async (ws: any) => {
+    if (!confirm(`确认将「${ws.file_path}」移入服务器隔离库？原文件将移出网站目录，可随时一键原位恢复。`)) return;
+    try {
+      await apiFetch('/api/v1/security/quarantine/isolate', {
+        method: 'POST',
+        body: JSON.stringify({
+          file_path: ws.file_path,
+          rule_name: ws.rule_name,
+          severity: ws.severity,
+          snippet: ws.snippet,
+        }),
+      });
+      notify(`已将 ${ws.file_path} 移入隔离库`);
+      loadAll();
+    } catch (e: any) {
+      notify(e.message, true);
+    }
+  };
+
+  const handleTrustFinding = async (ws: any) => {
+    try {
+      await apiFetch('/api/v1/security/quarantine/whitelist', {
+        method: 'POST',
+        body: JSON.stringify({
+          match_type: ws.sha256 ? 'sha256' : 'path',
+          value: ws.sha256 || ws.file_path,
+          remark: ws.file_path,
+        }),
+      });
+      if (ws.sha256) {
+        await apiFetch('/api/v1/security/quarantine/whitelist', {
+          method: 'POST',
+          body: JSON.stringify({ match_type: 'path', value: ws.file_path, remark: '手动信任放行' }),
+        }).catch(() => {});
+      }
+      notify(`已将 ${ws.file_path} 加入文件信任白名单`);
+      loadAll();
+    } catch (e: any) {
+      notify(e.message, true);
+    }
+  };
+
+  const handleRestoreQuarantine = async (rec: any, trustWhitelist: boolean) => {
+    const label = trustWhitelist ? '原位恢复并加入白名单' : '原位恢复';
+    if (!confirm(`确认将隔离文件「${rec.orig_path}」${label}？`)) return;
+    try {
+      await apiFetch('/api/v1/security/quarantine/restore', {
+        method: 'POST',
+        body: JSON.stringify({ id: rec.id, trust_whitelist: trustWhitelist }),
+      });
+      notify(`已${label}：${rec.orig_path}`);
+      loadAll();
+    } catch (e: any) {
+      notify(e.message, true);
+    }
+  };
+
+  const handleDeleteQuarantine = async (rec: any) => {
+    if (!confirm(`确定彻底删除隔离副本「${rec.orig_path}」吗？删除后将无法恢复。`)) return;
+    try {
+      await apiFetch(`/api/v1/security/quarantine?id=${encodeURIComponent(rec.id)}`, { method: 'DELETE' });
+      notify('已彻底删除隔离副本');
+      loadAll();
+    } catch (e: any) {
+      notify(e.message, true);
+    }
+  };
+
+  const handleRemoveFileWhitelist = async (id: string) => {
+    try {
+      await apiFetch(`/api/v1/security/quarantine/whitelist?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+      notify('已移出文件信任白名单');
+      loadAll();
+    } catch (e: any) {
+      notify(e.message, true);
+    }
   };
 
   const handleToggleWartime = async () => {
@@ -135,10 +228,10 @@ export const SecurityPage: React.FC<{
         body: '{}',
       });
       if (res.warning) {
-        notify(`云端镜像暂不可达，已继续使用本地基线库 (${res.status?.version || ''})`, true);
+        notify(`云端规则暂不可达，继续使用本地规则库`, true);
       } else {
         notify(
-          `同步成功：Nuclei ${res.status?.nuclei_cves || 0} 条全球 CVE (${res.status?.nuclei_web_rules || 0} 高精 Web 规则) + OWASP CRS ${(res.status?.crs_dict_count || 0) + (res.status?.scanner_count || 0)} 条核心字典`
+          `同步完成：CVE 规则 ${res.status?.rule_count || 0} 组 · PHP/CRS 字典 ${(res.status?.crs_dict_count || 0) + (res.status?.php_rules || 0)} 条 · 木马特征 ${res.status?.malware_sigs || 0} 条`
         );
       }
       loadAll();
@@ -157,7 +250,7 @@ export const SecurityPage: React.FC<{
         body: '{}',
       });
       setWebshells(res.items || []);
-      notify(`只读扫描完成：共核查 ${res.scanned_files || 0} 个脚本文件，发现 ${res.items?.length || 0} 个可疑后门`);
+      notify(`扫描完成：共核查 ${res.scanned_files || 0} 个脚本文件，发现 ${res.items?.length || 0} 个风险文件`);
       loadAll();
     } catch (e: any) {
       notify(e.message, true);
@@ -456,14 +549,14 @@ export const SecurityPage: React.FC<{
             <div>
               <div className="flex items-center flex-wrap gap-2">
                 <h2 className="text-base font-semibold text-gtext">
-                  {wartimeActive ? '⚡ 战时严防模式激活中' : 'OWASP libinjection + 云端 CVE 双核防御运行中'}
+                  {wartimeActive ? '⚡ 战时严防模式已激活' : '实时威胁防御运行中'}
                 </h2>
                 <span
                   className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
                     wartimeActive ? 'bg-gred-tint text-gred' : 'bg-ggreen-tint text-ggreen'
                   }`}
                 >
-                  {wartimeActive ? '⚡ 战时严防模式' : '🛡️ 平时宽松低误报'}
+                  {wartimeActive ? '战时严防' : '常态防御'}
                 </span>
                 <span
                   className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
@@ -473,26 +566,24 @@ export const SecurityPage: React.FC<{
                   }`}
                 >
                   {pauseAllBans
-                    ? '自动封禁已紧急暂停'
+                    ? '自动封禁已暂停'
                     : posture?.policy?.auto_mitigate
-                    ? '自动防火墙联防已开启'
-                    : '仅监测告警模式'}
+                    ? '自动拦截已开启'
+                    : '仅监测告警'}
                 </span>
                 <span className="px-2 py-0.5 rounded-full bg-gsurface border border-gdivider text-gmuted text-[11px] font-medium">
                   {sensLabel}
                 </span>
-                {cloudRules?.version && (
-                  <span className="px-2 py-0.5 rounded-full bg-gblue-tint/70 text-gblue text-[11px] font-mono">
-                    {cloudRules.nuclei_cves > 0
-                      ? `Nuclei ${cloudRules.nuclei_cves} CVE · CRS ${(cloudRules.crs_dict_count || 0) + (cloudRules.scanner_count || 0)}`
-                      : `漏洞库 ${cloudRules.version} (${cloudRules.rule_count || 0} CVE)`}
+                {posture?.policy?.ban_score_threshold > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-gblue-tint/70 text-gblue text-[11px] font-medium">
+                    评分阈值 {posture.policy.ban_score_threshold} 分
                   </span>
                 )}
               </div>
               <p className="text-xs text-gmuted mt-0.5">
                 {wartimeActive && wartimeReason
-                  ? `${wartimeReason} · CC 突发阈值自动收紧 50%，高危 WAF 1 次命中即拉黑`
-                  : '平时采用词法 AST 引擎 + 宽松突发容忍零误封；遭遇高并发/5xx 激增/SYN 洪泛时秒级切入战时严防并自动开启内核 SYN Cookies'}
+                  ? `${wartimeReason} · CC 阈值已自动收紧`
+                  : '常态下采用 10 分钟滚动威胁评分与阶梯封禁；异常洪泛时自动切入战时严防'}
               </p>
             </div>
           </div>
@@ -549,10 +640,10 @@ export const SecurityPage: React.FC<{
                 label: (
                   <>
                     <CloudDownload className="w-3.5 h-3.5" />
-                    漏洞库与后门巡检
-                    {webshells.length > 0 && (
+                    漏洞库与木马隔离
+                    {webshells.length + quarantineItems.filter((q) => q.status === 'quarantined').length > 0 && (
                       <span className="ml-1 px-1.5 py-0.2 rounded-full bg-gred text-white text-[10px]">
-                        {webshells.length}
+                        {webshells.length + quarantineItems.filter((q) => q.status === 'quarantined').length}
                       </span>
                     )}
                   </>
@@ -583,16 +674,16 @@ export const SecurityPage: React.FC<{
 
       {subView === 'vulns' && (
         <div className="space-y-5">
-          {/* Card 1: OWASP libinjection + Cloud CVE Rule Hot-Sync */}
+          {/* Card 1: Clean Rule Library Status */}
           <MotionCard index={1} className="p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gdivider pb-3">
               <div>
                 <div className="flex items-center gap-2">
                   <CloudDownload className="w-4 h-4 text-gblue" />
-                  <h3 className="text-sm font-semibold text-gtext">OWASP libinjection + Nuclei 万星漏洞库 + OWASP CRS 实时热同步</h3>
+                  <h3 className="text-sm font-semibold text-gtext">安全规则库同步</h3>
                 </div>
                 <p className="text-xs text-gmuted mt-0.5">
-                  直连全球两大权威开源规则库：<strong>ProjectDiscovery nuclei-templates (13.5k★)</strong> 与 <strong>OWASP Core Rule Set (3.4k★)</strong>，每 12 小时经国内可达镜像自动同步最新 CVE 与敏感探测字典（绝不订阅第三方 IP 黑名单，杜绝公网误封）
+                  整合 Nuclei、OWASP CRS、PHP 防注入及开源木马特征库，每 12 小时自动更新
                 </p>
               </div>
               <button
@@ -602,58 +693,60 @@ export const SecurityPage: React.FC<{
                 className="g-btn-primary !text-xs"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${syncingRules ? 'animate-spin' : ''}`} />
-                {syncingRules ? '正在同步全球漏洞库...' : '立即同步全球最新漏洞库 (Nuclei + CRS)'}
+                {syncingRules ? '同步中...' : '立即同步规则库'}
               </button>
             </div>
 
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5 text-xs">
               <div className="p-3.5 rounded-xl bg-gsurface border border-gdivider">
-                <div className="text-gmuted">本地词法 AST 引擎 (Coraza 4.1k★)</div>
-                <div className="font-semibold text-ggreen mt-1">OWASP libinjection-go v0.3.7</div>
-                <div className="text-[11px] text-gmuted mt-0.5">语义指纹识别未知变体 SQLi / XSS</div>
+                <div className="text-gmuted">语义与 PHP 防注入</div>
+                <div className="font-semibold text-ggreen mt-1">
+                  libinjection + {formatNumber(cloudRules.php_rules || 0)} 条 PHP 规则
+                </div>
+                <div className="text-[11px] text-gmuted mt-0.5">SQLi / XSS / PHP 函数与伪协议注入</div>
               </div>
               <div className="p-3.5 rounded-xl bg-gsurface border border-gdivider">
-                <div className="text-gmuted">ProjectDiscovery Nuclei (13.5k★)</div>
+                <div className="text-gmuted">CVE 漏洞规则</div>
                 <div className="font-mono font-semibold text-gblue mt-1">
-                  {cloudRules.nuclei_cves > 0 ? `${formatNumber(cloudRules.nuclei_cves)} 条全球 CVE` : '内置基线就绪'}
+                  {cloudRules.nuclei_cves > 0 ? `${formatNumber(cloudRules.nuclei_cves)} 条 CVE` : '内置基线就绪'}
                 </div>
                 <div className="text-[11px] text-gmuted mt-0.5">
-                  生效高精 Web 规则: {cloudRules.rule_count || 25} 组 (零误报过滤)
+                  生效高精 Web 规则: {cloudRules.rule_count || 25} 组
                 </div>
               </div>
               <div className="p-3.5 rounded-xl bg-gsurface border border-gdivider">
-                <div className="text-gmuted">OWASP CRS 核心字典 (3.4k★)</div>
+                <div className="text-gmuted">木马与核心特征</div>
                 <div className="font-semibold text-gtext mt-1">
-                  {formatNumber((cloudRules.crs_dict_count || 0) + (cloudRules.scanner_count || 0))} 条官方特征
+                  {formatNumber(cloudRules.malware_sigs || 0)} 木马 · {formatNumber((cloudRules.crs_dict_count || 0) + (cloudRules.scanner_count || 0))} CRS
                 </div>
-                <div className="text-[11px] text-gmuted mt-0.5">敏感文件 / LFI / Shell RCE / 扫描器 UA</div>
+                <div className="text-[11px] text-gmuted mt-0.5">WebShell 后门、敏感探测与扫描器特征</div>
               </div>
               <div className="p-3.5 rounded-xl bg-gsurface border border-gdivider">
-                <div className="text-gmuted">规则库版本与同步时间</div>
+                <div className="text-gmuted">最近同步状态</div>
                 <div className="font-mono font-semibold text-gtext mt-1 truncate" title={cloudRules.version || ''}>
                   {cloudRules.version || '内置基线'}
                 </div>
-                <div className="text-[11px] text-gmuted mt-0.5 truncate" title={cloudRules.last_error || cloudRules.source || ''}>
+                <div className="text-[11px] text-gmuted mt-0.5 truncate" title={cloudRules.last_error || ''}>
                   {cloudRules.last_error ||
-                    `${cloudRules.last_sync_at ? formatUnixTime(cloudRules.last_sync_at) : '就绪'} · 12h自动更新`}
+                    `${cloudRules.last_sync_at ? formatUnixTime(cloudRules.last_sync_at) : '已就绪'} · 每 12h 自动同步`}
                 </div>
               </div>
             </div>
           </MotionCard>
 
-          {/* Card 2: Read-Only /www/wwwroot WebShell Monitor */}
+          {/* Card 2: WebShell Scanner with Graded Quarantine */}
           <MotionCard index={2} className="overflow-hidden">
             <div className="p-5 border-b border-gdivider flex flex-wrap items-center justify-between gap-3">
               <div>
                 <div className="flex items-center gap-2 flex-wrap">
                   <FolderSearch className="w-4 h-4 text-gred" />
-                  <h3 className="text-sm font-semibold text-gtext">网站目录 WebShell 木马只读实时监控与巡检</h3>
-                  <span className="px-2.5 py-0.5 rounded-full bg-ggreen-tint text-ggreen text-[11px] font-semibold">
-                    100% 只读巡检 · 绝不擅自删文件
+                  <h3 className="text-sm font-semibold text-gtext">目录木马巡检（分级隔离 · 绝不自动删除）</h3>
+                  <span className="px-2.5 py-0.5 rounded-full bg-gblue-tint text-gblue text-[11px] font-semibold">
+                    高危确凿木马自动隔离 · 可疑混淆仅告警
                   </span>
                 </div>
                 <p className="text-xs text-gmuted mt-0.5">
-                  基于 <code className="font-mono">fsnotify</code> 实时监听 <code className="font-mono">{webshellDirs.join(', ')}</code> 新增/修改脚本（每 30 分钟全盘复查），精准捕获 PHP 一句话木马、冰蝎、哥斯拉、蚁剑、JSP/ASP 后门
+                  监控目录：<code className="font-mono">{webshellDirs.join(', ')}</code>（自动包含已接入 Nginx/Apache 站点根目录）
                 </p>
               </div>
               <button
@@ -663,7 +756,7 @@ export const SecurityPage: React.FC<{
                 className="g-btn-secondary !text-xs"
               >
                 <RefreshCw className={`w-3.5 h-3.5 text-gblue ${scanningWS ? 'animate-spin' : ''}`} />
-                {scanningWS ? '正在只读扫描...' : '立即扫描 /www/wwwroot 后门'}
+                {scanningWS ? '扫描中...' : '立即全盘扫描'}
               </button>
             </div>
 
@@ -671,20 +764,21 @@ export const SecurityPage: React.FC<{
               <table className="w-full text-left text-xs tabular-nums">
                 <thead className="bg-gsurface border-b border-gdivider text-gmuted">
                   <tr>
-                    <th className="py-3 px-5">可疑文件路径</th>
-                    <th className="py-3 px-4">命中木马特征规则</th>
-                    <th className="py-3 px-4">风险等级</th>
-                    <th className="py-3 px-4">可疑代码片段</th>
-                    <th className="py-3 px-5 text-right">发现时间</th>
+                    <th className="py-3 px-5">文件路径</th>
+                    <th className="py-3 px-4">命中特征</th>
+                    <th className="py-3 px-4">等级 / 状态</th>
+                    <th className="py-3 px-4">特征片段</th>
+                    <th className="py-3 px-4">发现时间</th>
+                    <th className="py-3 px-5 text-right">处置操作</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gdivider">
                   {webshells.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="py-10 text-center text-ggreen font-medium">
+                      <td colSpan={6} className="py-10 text-center text-ggreen font-medium">
                         <span className="inline-flex items-center gap-1.5">
                           <CheckCircle2 className="w-4 h-4" />
-                          网站目录安全洁净，未发现疑似 WebShell 后门脚本
+                          网站目录正常，未发现待处理的可疑木马文件
                         </span>
                       </td>
                     </tr>
@@ -693,19 +787,50 @@ export const SecurityPage: React.FC<{
                       <tr key={ws.id || ws.file_path} className="hover:bg-gred-tint/15">
                         <td className="py-3 px-5 font-mono font-semibold text-gred break-all">{ws.file_path}</td>
                         <td className="py-3 px-4 font-medium text-gtext">{ws.rule_name}</td>
-                        <td className="py-3 px-4">
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gred-tint text-gred text-[10px] font-bold">
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold mr-1.5 ${
+                              ws.severity === 'critical' ? 'bg-gred-tint text-gred' : 'bg-gyellow-tint text-[#B06000]'
+                            }`}
+                          >
                             <AlertOctagon className="w-3 h-3" />
-                            {String(ws.severity || 'CRITICAL').toUpperCase()}
+                            {ws.severity === 'critical' ? '高危确凿' : '可疑待确认'}
                           </span>
+                          {ws.status === 'quarantined' && (
+                            <span className="px-2 py-0.5 rounded-full bg-gblue-tint text-gblue text-[10px] font-semibold">
+                              已移入隔离库
+                            </span>
+                          )}
                         </td>
-                        <td className="py-3 px-4 max-w-md">
+                        <td className="py-3 px-4 max-w-xs">
                           <code className="block bg-gsurface px-2 py-1 rounded font-mono text-[11px] truncate" title={ws.snippet}>
                             {ws.snippet}
                           </code>
                         </td>
-                        <td className="py-3 px-5 text-right text-gmuted whitespace-nowrap">
+                        <td className="py-3 px-4 text-gmuted whitespace-nowrap">
                           {formatUnixTime(ws.detected_at)}
+                        </td>
+                        <td className="py-3 px-5 text-right whitespace-nowrap">
+                          {ws.status !== 'quarantined' ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleIsolateFinding(ws)}
+                                className="px-2.5 py-1 rounded-full bg-gred-tint text-gred hover:bg-gred hover:text-white transition font-medium"
+                              >
+                                移入隔离库
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleTrustFinding(ws)}
+                                className="px-2.5 py-1 rounded-full border border-gborder text-gmuted hover:text-gtext hover:bg-gsurface transition font-medium"
+                              >
+                                信任加白
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-gmuted text-[11px]">请在下方隔离库管理</span>
+                          )}
                         </td>
                       </tr>
                     ))
@@ -713,6 +838,138 @@ export const SecurityPage: React.FC<{
                 </tbody>
               </table>
             </div>
+          </MotionCard>
+
+          {/* Card 3: Server Quarantine Vault */}
+          <MotionCard index={3} className="overflow-hidden">
+            <div className="p-5 border-b border-gdivider flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Archive className="w-4 h-4 text-gblue" />
+                  <h3 className="text-sm font-semibold text-gtext">服务器文件隔离库</h3>
+                  <span className="px-2.5 py-0.5 rounded-full bg-gsurface border border-gdivider text-gmuted text-[11px] font-mono">
+                    已占用 {formatBytes(quarantineBytes)} / 500 MB 上限
+                  </span>
+                </div>
+                <p className="text-xs text-gmuted mt-0.5">
+                  被隔离文件以只读不可执行权限保存在服务器独立隔离目录，支持随时一键原位恢复或恢复并加白
+                </p>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs tabular-nums">
+                <thead className="bg-gsurface border-b border-gdivider text-gmuted">
+                  <tr>
+                    <th className="py-3 px-5">原路径</th>
+                    <th className="py-3 px-4">命中规则</th>
+                    <th className="py-3 px-4">来源 / 状态</th>
+                    <th className="py-3 px-4">大小 / 时间</th>
+                    <th className="py-3 px-5 text-right">隔离处置</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gdivider">
+                  {quarantineItems.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-8 text-center text-gmuted">
+                        隔离库当前为空
+                      </td>
+                    </tr>
+                  ) : (
+                    quarantineItems.map((rec) => (
+                      <tr key={rec.id} className="hover:bg-gsurface/60">
+                        <td className="py-3 px-5">
+                          <div className="font-mono font-semibold text-gtext break-all">{rec.orig_path}</div>
+                          <div className="font-mono text-[10px] text-gmuted truncate max-w-md" title={rec.sha256}>
+                            SHA256: {rec.sha256}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 text-gtext">{rec.rule_name}</td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold mr-1.5 ${
+                              rec.status === 'quarantined'
+                                ? 'bg-gred-tint text-gred'
+                                : 'bg-ggreen-tint text-ggreen'
+                            }`}
+                          >
+                            {rec.status === 'quarantined' ? '已隔离' : '已恢复'}
+                          </span>
+                          <span className="text-[11px] text-gmuted">{rec.auto_action ? '自动隔离' : '手动隔离'}</span>
+                        </td>
+                        <td className="py-3 px-4 text-gmuted whitespace-nowrap">
+                          {formatBytes(rec.size_bytes)} · {formatUnixTime(rec.quarantined_at)}
+                        </td>
+                        <td className="py-3 px-5 text-right whitespace-nowrap">
+                          {rec.status === 'quarantined' ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleRestoreQuarantine(rec, false)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-gblue/40 text-gblue hover:bg-gblue-tint transition font-medium"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                原位恢复
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRestoreQuarantine(rec, true)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-ggreen-tint text-ggreen hover:opacity-85 transition font-medium"
+                              >
+                                <ShieldCheck className="w-3 h-3" />
+                                恢复并加白
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteQuarantine(rec)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-gmuted hover:text-gred hover:bg-gred-tint transition"
+                                title="彻底删除隔离副本"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteQuarantine(rec)}
+                              className="text-xs text-gmuted hover:text-gred"
+                            >
+                              清除记录
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {fileWhitelist.length > 0 && (
+              <div className="p-4 border-t border-gdivider bg-gsurface/50 space-y-2">
+                <div className="text-xs font-semibold text-gtext">已信任放行的文件白名单（{fileWhitelist.length} 条）</div>
+                <div className="flex flex-wrap gap-2">
+                  {fileWhitelist.map((fw) => (
+                    <span
+                      key={fw.id}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white border border-gborder text-[11px] font-mono text-gtext"
+                    >
+                      <span className="text-ggreen font-semibold uppercase">{fw.match_type}</span>
+                      <span className="max-w-xs truncate" title={fw.value}>
+                        {fw.remark || fw.value}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveFileWhitelist(fw.id)}
+                        className="text-gmuted hover:text-gred ml-0.5"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
           </MotionCard>
         </div>
       )}
@@ -854,7 +1111,8 @@ export const SecurityPage: React.FC<{
                   { k: 'cc_flood', l: 'CC 洪泛' },
                   { k: 'ddos_net', l: 'SYN DDoS' },
                   { k: 'rce', l: 'RCE 命令执行' },
-                  { k: 'cve_exploit', l: '新 CVE 漏洞' },
+                  { k: 'php_injection', l: 'PHP 注入' },
+                  { k: 'cve_exploit', l: 'CVE 漏洞' },
                   { k: 'sqli', l: 'SQL 注入' },
                   { k: 'lfi', l: '目录穿越' },
                   { k: 'xss', l: 'XSS 跨站' },

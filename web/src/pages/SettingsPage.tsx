@@ -19,6 +19,11 @@ import {
   Smartphone,
   History,
   KeyRound,
+  ChevronDown,
+  ChevronUp,
+  Globe,
+  Download,
+  Upload,
 } from 'lucide-react';
 import { apiFetch, formatBytes, formatUnixTime } from '../api';
 import { SlidingTabs } from '../components/MotionPrimitives';
@@ -51,9 +56,14 @@ export const SettingsPage: React.FC<{
   const [baotaStatus, setBaotaStatus] = useState<any>(null);
   const [saving, setSaving] = useState(false);
   const [testingSMTP, setTestingSMTP] = useState(false);
+  const [testingSMTPAlert, setTestingSMTPAlert] = useState(false);
   const [testingWebhook, setTestingWebhook] = useState(false);
   const [copiedToken, setCopiedToken] = useState(false);
   const [copiedCDN, setCopiedCDN] = useState(false);
+  const [showAdvancedDefense, setShowAdvancedDefense] = useState(false);
+  const [cdnServerTab, setCdnServerTab] = useState<'nginx' | 'apache'>('nginx');
+  const [proxySSL, setProxySSL] = useState({ cert: '', key: '' });
+  const [restoringBackup, setRestoringBackup] = useState(false);
   const [checkingUpd, setCheckingUpd] = useState(false);
   const [applyingUpd, setApplyingUpd] = useState(false);
   const [updInfo, setUpdInfo] = useState<any>(null);
@@ -71,6 +81,7 @@ export const SettingsPage: React.FC<{
   const [geoPickerOpen, setGeoPickerOpen] = useState(false);
   const [tamperKeywordsText, setTamperKeywordsText] = useState('');
   const [smtpToText, setSmtpToText] = useState('');
+  const [smtpAlertToText, setSmtpAlertToText] = useState('');
 
   const [oldPassword, setOldPassword] = useState('');
   const [newUsername, setNewUsername] = useState('');
@@ -105,6 +116,7 @@ export const SettingsPage: React.FC<{
         setSelectedGeoRegions(s.security?.geo_countries || []);
         setTamperKeywordsText((s.security?.tamper_keywords || []).join(', '));
         setSmtpToText((s.smtp?.to_emails || []).join(', '));
+        setSmtpAlertToText((s.smtp?.alert_to_emails || []).join(', '));
       })
       .catch((e) => notify(e.message, true));
 
@@ -221,6 +233,7 @@ export const SettingsPage: React.FC<{
     smtp: {
       ...settings.smtp,
       to_emails: splitList(smtpToText),
+      alert_to_emails: splitList(smtpAlertToText),
     },
   });
 
@@ -345,6 +358,28 @@ export const SettingsPage: React.FC<{
         after: boolStr(nSec.enable_cms_exclusions),
       });
       impacts.push('该选项控制是否对 WordPress / Halo / Typecho / phpMyAdmin 后台正常富文本保存动作降低误报权重。');
+    }
+
+    if ((pSec.ban_score_threshold || 10) !== (nSec.ban_score_threshold || 10)) {
+      diffs.push({
+        label: '10 分钟威胁评分自动拉黑阈值',
+        before: `${pSec.ban_score_threshold || 10} 分`,
+        after: `${nSec.ban_score_threshold || 10} 分`,
+      });
+      impacts.push('单 IP 在 10 分钟内累计威胁评分达到该阈值后，将自动触发阶梯封禁（15分→2时→24时→7天）。');
+    }
+    if ((prev.panel_domain || '') !== (next.panel_domain || '') || !!prev.block_direct_ip !== !!next.block_direct_ip) {
+      if (next.block_direct_ip) danger = true;
+      diffs.push({
+        label: '面板域名绑定 / 禁止裸 IP 直连',
+        before: `${prev.panel_domain || '未绑定'} (${boolStr(prev.block_direct_ip)})`,
+        after: `${next.panel_domain || '未绑定'} (${boolStr(next.block_direct_ip)})`,
+      });
+      impacts.push(
+        next.block_direct_ip
+          ? '开启禁止裸 IP 直连后，必须通过已绑定域名访问面板；如域名解析异常可在 SSH 执行 trace domain-off 恢复。'
+          : '面板域名配置变更已生效，未开启裸 IP 限制时仍支持 IP:端口 访问。'
+      );
     }
 
     if ((prev.port || 9098) !== (next.port || 9098)) {
@@ -716,6 +751,110 @@ export const SettingsPage: React.FC<{
     }
   };
 
+  const handleTestSMTPAlert = async () => {
+    setTestingSMTPAlert(true);
+    try {
+      await apiFetch('/api/v1/settings/smtp-alert-test', {
+        method: 'POST',
+        body: JSON.stringify(buildUpdatedSettings().smtp),
+      });
+      notify('安全警报测试邮件已发出，请查收');
+    } catch (err: any) {
+      notify(err.message, true);
+    } finally {
+      setTestingSMTPAlert(false);
+    }
+  };
+
+  const handleTogglePanelProxy = (enable: boolean) => {
+    const dom = (settings.panel_domain || '').trim();
+    if (enable && !dom) {
+      notify('请先填写需要绑定的面板域名（例如 trace.yourdomain.com）', true);
+      return;
+    }
+    setPendingConfirm({
+      title: enable ? `确认生成面板域名反向代理配置 (${dom})？` : '确认移除面板域名反向代理配置？',
+      diffs: [
+        {
+          label: '面板反向代理目标',
+          before: enable ? '未注入独立反代配置' : dom || '00_trace_panel_proxy.conf',
+          after: enable ? `将 ${dom} 反代至 127.0.0.1:${settings.port || 9098}` : '移除独立反代文件并重载 Web 服务',
+        },
+      ],
+      impacts: enable
+        ? [
+            '仅在检测到 Nginx / Apache 的独立配置目录生成 00_trace_panel_proxy.conf，不改动业务站点配置。',
+            '若留空证书路径，将自动检测宝塔或 Let’s Encrypt 对应域名证书并配置 HTTPS；未找到时先以 HTTP 80 反代。',
+            '写入后自动执行 nginx -t / apachectl -t 预检，语法失败自动回滚。',
+          ]
+        : ['移除 Trace 生成的 00_trace_panel_proxy.conf 并重载 Nginx / Apache，不影响业务网站。'],
+      confirmText: enable ? '确认生成并重载' : '确认移除',
+      danger: !enable,
+      execute: async () => {
+        setSaving(true);
+        try {
+          await apiFetch('/api/v1/baota/panel-proxy', {
+            method: 'POST',
+            body: JSON.stringify({
+              enable,
+              domain: dom,
+              ssl_cert: proxySSL.cert.trim(),
+              ssl_key: proxySSL.key.trim(),
+            }),
+          });
+          notify(enable ? `面板域名反代 (${dom}) 已写入并完成重载` : '已安全移除面板域名反代配置');
+          setPendingConfirm(null);
+          loadAll();
+        } catch (err: any) {
+          notify(err.message, true);
+        } finally {
+          setSaving(false);
+        }
+      },
+    });
+  };
+
+  const handleExportBackup = async () => {
+    try {
+      const resp = await fetch('/api/v1/settings/backup', { credentials: 'include' });
+      if (!resp.ok) throw new Error('导出备份失败');
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `trace-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      notify('已导出面板配置与规则 JSON 备份');
+    } catch (err: any) {
+      notify(err.message || '导出失败', true);
+    }
+  };
+
+  const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!confirm(`确认从备份文件「${file.name}」恢复面板配置、站点与规则？（当前管理员密码与 2FA 密钥保持不变）`)) return;
+    setRestoringBackup(true);
+    try {
+      const text = await file.text();
+      const res = await apiFetch<{ sites: number; whitelist: number; custom_rules: number }>('/api/v1/settings/restore', {
+        method: 'POST',
+        body: text,
+      });
+      notify(`恢复成功：站点 ${res.sites} 个、白名单 ${res.whitelist} 条、自定义规则 ${res.custom_rules} 条`);
+      loadAll();
+      onSettingsUpdated();
+    } catch (err: any) {
+      notify(err.message || '导入恢复失败', true);
+    } finally {
+      setRestoringBackup(false);
+    }
+  };
+
   const handleTestWebhook = async () => {
     setTestingWebhook(true);
     try {
@@ -750,7 +889,7 @@ export const SettingsPage: React.FC<{
       diffs: [
         {
           label: 'Trace 核心二进制版本',
-          before: updInfo?.current_version || sysInfo?.version || '2.3.2',
+          before: updInfo?.current_version || sysInfo?.version || '2.4.0',
           after: updInfo?.latest_version || '最新发行版',
         },
       ],
@@ -792,9 +931,9 @@ export const SettingsPage: React.FC<{
 
   const applySensitivityPreset = (lvl: 'relaxed' | 'balanced' | 'strict') => {
     const presets = {
-      relaxed: { cc_burst_capacity: 100, cc_sustained_qps: 20, cc_threshold_reqs: 220, waf_score_threshold: 8 },
-      balanced: { cc_burst_capacity: 60, cc_sustained_qps: 12, cc_threshold_reqs: 120, waf_score_threshold: 5 },
-      strict: { cc_burst_capacity: 35, cc_sustained_qps: 7, cc_threshold_reqs: 75, waf_score_threshold: 4 },
+      relaxed: { cc_burst_capacity: 100, cc_sustained_qps: 20, cc_threshold_reqs: 220, waf_score_threshold: 8, ban_score_threshold: 15 },
+      balanced: { cc_burst_capacity: 60, cc_sustained_qps: 12, cc_threshold_reqs: 120, waf_score_threshold: 5, ban_score_threshold: 10 },
+      strict: { cc_burst_capacity: 35, cc_sustained_qps: 7, cc_threshold_reqs: 75, waf_score_threshold: 4, ban_score_threshold: 6 },
     };
     setSettings({
       ...settings,
@@ -837,7 +976,7 @@ export const SettingsPage: React.FC<{
               label: (
                 <>
                   <Radar className="w-3.5 h-3.5" />
-                  CC/DDoS 与自定义防御规则
+                  安全防御策略
                 </>
               ),
             },
@@ -846,7 +985,7 @@ export const SettingsPage: React.FC<{
               label: (
                 <>
                   <Layers className="w-3.5 h-3.5" />
-                  宝塔兼容与 CDN 真实 IP
+                  Web 服务、CDN 与域名
                 </>
               ),
             },
@@ -864,7 +1003,7 @@ export const SettingsPage: React.FC<{
               label: (
                 <>
                   <Mail className="w-3.5 h-3.5" />
-                  周报 / 月报 SMTP 邮件
+                  邮件报表与安全警报
                 </>
               ),
             },
@@ -1108,26 +1247,23 @@ export const SettingsPage: React.FC<{
         </form>
       )}
 
-      {/* TAB 2: CrowdSec + OWASP CRS Anti-False-Positive Defense + Custom Rule Builder (#3, #5) */}
+      {/* TAB 2: Simplified Core Defense + Collapsible Advanced Settings + Custom Rules */}
       {tab === 'defense' && (
         <div className="space-y-5">
           <form onSubmit={requestSaveConfirmation} className="g-card p-6 space-y-5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gdivider pb-3">
               <div>
-                <h3 className="text-sm font-semibold text-gtext">
-                  CrowdSec 令牌桶 + OWASP CRS 累积评分防误判引擎策略
-                </h3>
+                <h3 className="text-sm font-semibold text-gtext">核心防护设置</h3>
                 <p className="text-gmuted mt-0.5">
-                  已内置静态后缀免计入、搜索引擎真蜘蛛豁免与异常行为二次确认，彻底解决正常访客并发加载页面误判 CC 的问题
+                  开启自动防御后，单 IP 在 10 分钟内累计威胁评分达标即触发阶梯封禁（15 分钟 → 2 小时 → 24 小时 → 7 天，永不自动永久封禁）
                 </p>
               </div>
 
-              {/* 3-Level Sensitivity Switch */}
               <div className="flex items-center gap-1.5 bg-gsurface p-1 rounded-full border border-gdivider">
                 {[
-                  { k: 'relaxed', l: '🟢 宽松防误报' },
-                  { k: 'balanced', l: '🔵 平衡推荐' },
-                  { k: 'strict', l: '🔴 高敏严格' },
+                  { k: 'relaxed', l: '宽松防误报' },
+                  { k: 'balanced', l: '平衡推荐' },
+                  { k: 'strict', l: '高敏严格' },
                 ].map((opt) => (
                   <button
                     type="button"
@@ -1145,171 +1281,89 @@ export const SettingsPage: React.FC<{
               </div>
             </div>
 
-            <div className="flex flex-wrap gap-6">
-              <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={!!sec.enable_cc_detect}
-                  onChange={(e) => setSettings({ ...settings, security: { ...sec, enable_cc_detect: e.target.checked } })}
-                  className="rounded text-gblue"
-                />
-                <span>开启 7 层 CrowdSec 双速令牌桶 CC 检测</span>
-              </label>
-              <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={!!sec.enable_waf_detect}
-                  onChange={(e) => setSettings({ ...settings, security: { ...sec, enable_waf_detect: e.target.checked } })}
-                  className="rounded text-gblue"
-                />
-                <span>开启 OWASP CRS 异常评分被动 WAF 审计</span>
-              </label>
-              <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={sec.enable_cms_exclusions !== false}
-                  onChange={(e) =>
-                    setSettings({ ...settings, security: { ...sec, enable_cms_exclusions: e.target.checked } })
-                  }
-                  className="rounded text-gblue"
-                />
-                <span>开启 WordPress / Halo / Typecho / phpMyAdmin 后台防误报白名单</span>
-              </label>
-              <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={!!sec.enable_ssh_guard}
-                  onChange={(e) => setSettings({ ...settings, security: { ...sec, enable_ssh_guard: e.target.checked } })}
-                  className="rounded text-gblue"
-                />
-                <span>开启宿主机 SSH 暴力破解监听</span>
-              </label>
-              <label className="inline-flex items-center gap-2 font-semibold text-gblue cursor-pointer">
+            {/* Core Toggles */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-gdivider bg-gblue-tint/30 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={!!sec.auto_mitigate}
                   onChange={(e) => setSettings({ ...settings, security: { ...sec, auto_mitigate: e.target.checked } })}
-                  className="rounded text-gblue"
+                  className="rounded text-gblue mt-0.5"
                 />
-                <span>⚡ 超阈值自动通过内核防火墙封禁攻击源 IP（仅限 80/443 端口）</span>
+                <div>
+                  <div className="font-semibold text-gblue">自动封禁拦截</div>
+                  <div className="text-[11px] text-gmuted mt-0.5">达标 IP 自动在 80/443 端口拦截</div>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-gdivider bg-gsurface/70 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sec.enable_tiered_auto_ban !== false}
+                  onChange={(e) =>
+                    setSettings({ ...settings, security: { ...sec, enable_tiered_auto_ban: e.target.checked } })
+                  }
+                  className="rounded text-gblue mt-0.5"
+                />
+                <div>
+                  <div className="font-semibold text-gtext">四阶梯自动封禁</div>
+                  <div className="text-[11px] text-gmuted mt-0.5">15分 → 2时 → 24时 → 7天</div>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-gdivider bg-gsurface/70 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sec.enable_php_protection !== false}
+                  onChange={(e) =>
+                    setSettings({ ...settings, security: { ...sec, enable_php_protection: e.target.checked } })
+                  }
+                  className="rounded text-gblue mt-0.5"
+                />
+                <div>
+                  <div className="font-semibold text-gtext">PHP 注入与上传防护</div>
+                  <div className="text-[11px] text-gmuted mt-0.5">拦截 PHP 函数、伪协议与木马上传</div>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-gdivider bg-gsurface/70 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sec.auto_quarantine_webshell !== false}
+                  onChange={(e) =>
+                    setSettings({ ...settings, security: { ...sec, auto_quarantine_webshell: e.target.checked } })
+                  }
+                  className="rounded text-gblue mt-0.5"
+                />
+                <div>
+                  <div className="font-semibold text-gtext">高危木马自动隔离</div>
+                  <div className="text-[11px] text-gmuted mt-0.5">确凿后门移入隔离库（绝不自动删除）</div>
+                </div>
               </label>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            {/* Core Parameters */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div>
-                <label className="block text-gmuted mb-1">令牌桶瞬时突发容量 (Burst)</label>
-                <input
-                  type="number"
-                  min={15}
-                  value={sec.cc_burst_capacity || 60}
-                  onChange={(e) =>
-                    setSettings({ ...settings, security: { ...sec, cc_burst_capacity: Number(e.target.value) } })
-                  }
-                  className="g-input font-mono"
-                />
-              </div>
-              <div>
-                <label className="block text-gmuted mb-1">令牌桶允许持续速率 (QPS/IP)</label>
-                <input
-                  type="number"
-                  min={2}
-                  step="0.5"
-                  value={sec.cc_sustained_qps || 12}
-                  onChange={(e) =>
-                    setSettings({ ...settings, security: { ...sec, cc_sustained_qps: Number(e.target.value) } })
-                  }
-                  className="g-input font-mono"
-                />
-              </div>
-              <div>
-                <label className="block text-gmuted mb-1">CC 统计窗 (秒) / 兜底硬阈值</label>
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    type="number"
-                    min={5}
-                    max={120}
-                    value={sec.cc_window_sec || 10}
-                    onChange={(e) =>
-                      setSettings({ ...settings, security: { ...sec, cc_window_sec: Number(e.target.value) } })
-                    }
-                    className="g-input font-mono"
-                  />
-                  <input
-                    type="number"
-                    min={20}
-                    value={sec.cc_threshold_reqs || 120}
-                    onChange={(e) =>
-                      setSettings({ ...settings, security: { ...sec, cc_threshold_reqs: Number(e.target.value) } })
-                    }
-                    className="g-input font-mono"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="block text-gmuted mb-1">OWASP WAF 触发告警总分阈值</label>
+                <label className="block text-gmuted mb-1 font-medium">
+                  10 分钟威胁累计评分拉黑阈值（推荐 10 分）
+                </label>
                 <input
                   type="number"
                   min={3}
-                  max={25}
-                  value={sec.waf_score_threshold || 5}
+                  max={100}
+                  value={sec.ban_score_threshold || 10}
                   onChange={(e) =>
-                    setSettings({ ...settings, security: { ...sec, waf_score_threshold: Number(e.target.value) } })
+                    setSettings({ ...settings, security: { ...sec, ban_score_threshold: Number(e.target.value) } })
                   }
                   className="g-input font-mono"
                 />
-              </div>
-
-              <div>
-                <label className="block text-gmuted mb-1">TCP SYN_RECV 半连接告警阈值</label>
-                <input
-                  type="number"
-                  min={32}
-                  value={sec.syn_flood_threshold || 128}
-                  onChange={(e) =>
-                    setSettings({ ...settings, security: { ...sec, syn_flood_threshold: Number(e.target.value) } })
-                  }
-                  className="g-input font-mono"
-                />
+                <div className="text-[11px] text-gmuted mt-1">
+                  单 IP 累计满该分值即自动封禁（RCE/PHP 注入约 6 分，SQLi/XSS 约 4 分，CC 突发直接触发）
+                </div>
               </div>
               <div>
-                <label className="block text-gmuted mb-1">自动封禁冷却时长 (秒，0=永久)</label>
-                <input
-                  type="number"
-                  min={0}
-                  value={sec.auto_ban_duration_sec ?? 3600}
-                  onChange={(e) =>
-                    setSettings({ ...settings, security: { ...sec, auto_ban_duration_sec: Number(e.target.value) } })
-                  }
-                  className="g-input font-mono"
-                />
-              </div>
-              <div>
-                <label className="block text-gmuted mb-1">5 分钟高危 WAF 自动封禁次数</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={sec.waf_auto_ban_hits || 5}
-                  onChange={(e) =>
-                    setSettings({ ...settings, security: { ...sec, waf_auto_ban_hits: Number(e.target.value) } })
-                  }
-                  className="g-input font-mono"
-                />
-              </div>
-              <div>
-                <label className="block text-gmuted mb-1">5 分钟 SSH 失败自动封禁次数</label>
-                <input
-                  type="number"
-                  min={2}
-                  value={sec.ssh_max_fails || 5}
-                  onChange={(e) =>
-                    setSettings({ ...settings, security: { ...sec, ssh_max_fails: Number(e.target.value) } })
-                  }
-                  className="g-input font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block text-gmuted mb-1">SSL 证书到期预警天数</label>
+                <label className="block text-gmuted mb-1 font-medium">SSL 证书到期预警天数</label>
                 <input
                   type="number"
                   min={1}
@@ -1320,8 +1374,8 @@ export const SettingsPage: React.FC<{
                   className="g-input font-mono"
                 />
               </div>
-              <div className="md:col-span-3">
-                <label className="block text-gmuted mb-1">攻击态势图本机服务器所在坐标区域（决定飞线汇聚终点）</label>
+              <div>
+                <label className="block text-gmuted mb-1 font-medium">服务器所在区域（攻击飞线终点）</label>
                 <select
                   value={sec.defended_region || '北京'}
                   onChange={(e) => setSettings({ ...settings, security: { ...sec, defended_region: e.target.value } })}
@@ -1336,32 +1390,26 @@ export const SettingsPage: React.FC<{
               </div>
             </div>
 
-            {/* Extended v2.2 Mainstream Capabilities: GeoIP Access Control + Fake Spider + Isolated SSH + Uptime/Tamper */}
-            <div className="bg-gsurface p-4 rounded-2xl border border-gdivider space-y-4">
-              <div className="font-semibold text-gtext">
-                进阶主动防御扩展（地域封禁 · 假蜘蛛自动拉黑 · SSH 独立限时监狱 · 暗链篡改巡检）
-              </div>
-
+            {/* GeoIP Access Control */}
+            <div className="bg-gsurface p-4 rounded-2xl border border-gdivider space-y-3">
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div>
-                  <label className="block text-gmuted mb-1">GeoIP 地域访问控制模式</label>
+                  <label className="block text-gmuted mb-1 font-medium">地域访问控制 (GeoIP)</label>
                   <select
                     value={sec.geo_block_mode || 'off'}
                     onChange={(e) => setSettings({ ...settings, security: { ...sec, geo_block_mode: e.target.value } })}
                     className="g-input font-medium bg-white"
                   >
                     <option value="off">关闭地域限制（全球正常放行）</option>
-                    <option value="block_overseas">🌏 一键拦截全部中国境外访问</option>
-                    <option value="block_list">🚫 拦截下方点选的国家 / 省份</option>
-                    <option value="allow_list">✅ 仅放行下方点选的国家 / 省份</option>
+                    <option value="block_overseas">一键拦截全部中国境外访问</option>
+                    <option value="block_list">拦截下方点选的国家 / 省份</option>
+                    <option value="allow_list">仅放行下方点选的国家 / 省份</option>
                   </select>
                 </div>
 
                 <div className="md:col-span-2">
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
-                    <label className="text-gmuted">
-                      可视化点选目标国家或国内省份（直接对接离线 ip2region 标准库，杜绝手打错别字失效）
-                    </label>
+                    <label className="text-gmuted">选择目标国家或国内省份</label>
                     {(sec.geo_block_mode === 'block_list' || sec.geo_block_mode === 'allow_list') && (
                       <div className="flex items-center gap-1.5">
                         <button
@@ -1391,12 +1439,11 @@ export const SettingsPage: React.FC<{
                   {(!sec.geo_block_mode || sec.geo_block_mode === 'off' || sec.geo_block_mode === 'block_overseas') ? (
                     <div className="g-input bg-white/60 text-gmuted flex items-center">
                       {sec.geo_block_mode === 'block_overseas'
-                        ? '当前已设为「一键拦截全部中国境外访问」，无需手动点选国家名单'
-                        : '切换到「拦截指定国家/省份」或「仅放行指定国家/省份」后可在此点选地区'}
+                        ? '当前已设为「一键拦截全部中国境外访问」'
+                        : '切换到「拦截/放行指定国家/省份」后可在此点选'}
                     </div>
                   ) : (
                     <div className="bg-white border border-gborder rounded-xl p-2.5 space-y-2.5">
-                      {/* Selected Chips */}
                       <div className="flex flex-wrap items-center gap-1.5">
                         {selectedGeoRegions.map((reg) => (
                           <span
@@ -1422,22 +1469,21 @@ export const SettingsPage: React.FC<{
                           onClick={() => setGeoPickerOpen((o) => !o)}
                           className="px-2.5 py-0.5 rounded-full border border-dashed border-gblue text-gblue hover:bg-gblue-tint/50 text-xs font-medium transition"
                         >
-                          {geoPickerOpen ? '收起地区选择面板 ▲' : '+ 点击勾选国家 / 省份 ▼'}
+                          {geoPickerOpen ? '收起地区选择 ▲' : '+ 点击勾选国家 / 省份 ▼'}
                         </button>
                       </div>
 
-                      {/* Expandable Searchable Standard Region Grid */}
                       {geoPickerOpen && (
                         <div className="border-t border-gdivider pt-2.5 space-y-2.5">
                           <input
                             value={geoSearch}
                             onChange={(e) => setGeoSearch(e.target.value)}
-                            placeholder="输入拼音或汉字快速筛选国家 / 省份（如：美国、广东）..."
+                            placeholder="筛选国家 / 省份..."
                             className="g-input !py-1.5"
                           />
                           <div className="max-h-48 overflow-y-auto space-y-2.5 pr-1">
                             <div>
-                              <div className="text-[11px] font-semibold text-gmuted mb-1">🌏 海外国家与地区（ip2region 标准名）</div>
+                              <div className="text-[11px] font-semibold text-gmuted mb-1">海外国家与地区</div>
                               <div className="flex flex-wrap gap-1.5">
                                 {Object.keys(WORLD_COUNTRY_MAP)
                                   .filter((c) => c !== '海外' && (!geoSearch.trim() || c.includes(geoSearch.trim())))
@@ -1465,7 +1511,7 @@ export const SettingsPage: React.FC<{
                               </div>
                             </div>
                             <div>
-                              <div className="text-[11px] font-semibold text-gmuted mb-1">🇨🇳 中国省级行政区（34 省/直辖市/自治区/港澳台）</div>
+                              <div className="text-[11px] font-semibold text-gmuted mb-1">中国省级行政区</div>
                               <div className="flex flex-wrap gap-1.5">
                                 {Object.keys(CHINA_PROVINCE_COORDS)
                                   .filter((p) => !geoSearch.trim() || p.includes(geoSearch.trim()))
@@ -1499,78 +1545,217 @@ export const SettingsPage: React.FC<{
                   )}
                 </div>
               </div>
-
               {sec.geo_block_mode && sec.geo_block_mode !== 'off' && !sec.auto_mitigate && (
                 <div className="text-[11px] text-[#B06000] bg-gyellow-tint/60 border border-gyellow/30 rounded-lg px-3 py-2">
-                  💡 提示：当前上方未勾选「超阈值自动通过内核防火墙封禁」，地域命中将只记录审计告警；若需在 80/443 端口真正阻断访问，请同时勾选上方自动封禁开关。
+                  提示：当前未开启「自动封禁拦截」，地域命中将仅记录告警；如需真正阻断访问请同时开启自动封禁。
                 </div>
               )}
+            </div>
 
-              <div className="flex flex-wrap gap-6 pt-1">
-                <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
-                  <input
-                    type="checkbox"
-                    checked={sec.geo_allow_spiders !== false}
-                    onChange={(e) =>
-                      setSettings({ ...settings, security: { ...sec, geo_allow_spiders: e.target.checked } })
-                    }
-                    className="rounded text-ggreen"
-                  />
-                  <span>地域封禁自动豁免已核验真蜘蛛（Googlebot / Bingbot 不受禁海外影响，保护 SEO）</span>
-                </label>
+            {/* Collapsible Advanced Defense Parameters */}
+            <div className="border border-gdivider rounded-2xl overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowAdvancedDefense((v) => !v)}
+                className="w-full px-4 py-3 bg-gsurface/80 hover:bg-gsurface flex items-center justify-between text-xs font-semibold text-gtext transition"
+              >
+                <span>更多高级参数（CC 令牌桶 · WAF 单次阈值 · SYN · CMS 白名单 · 暗链词库）</span>
+                {showAdvancedDefense ? <ChevronUp className="w-4 h-4 text-gmuted" /> : <ChevronDown className="w-4 h-4 text-gmuted" />}
+              </button>
 
-                <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
-                  <input
-                    type="checkbox"
-                    checked={!!sec.auto_block_fake_spider}
-                    onChange={(e) =>
-                      setSettings({ ...settings, security: { ...sec, auto_block_fake_spider: e.target.checked } })
-                    }
-                    className="rounded text-gred"
-                  />
-                  <span>自动拦截冒充百度/谷歌 UA 的伪装假蜘蛛</span>
-                </label>
+              {showAdvancedDefense && (
+                <div className="p-4 space-y-4 border-t border-gdivider bg-white">
+                  <div className="flex flex-wrap gap-5">
+                    <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={!!sec.enable_cc_detect}
+                        onChange={(e) => setSettings({ ...settings, security: { ...sec, enable_cc_detect: e.target.checked } })}
+                        className="rounded text-gblue"
+                      />
+                      <span>开启 CC 令牌桶检测</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={!!sec.enable_waf_detect}
+                        onChange={(e) => setSettings({ ...settings, security: { ...sec, enable_waf_detect: e.target.checked } })}
+                        className="rounded text-gblue"
+                      />
+                      <span>开启 WAF 语义与规则审计</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={sec.enable_cms_exclusions !== false}
+                        onChange={(e) =>
+                          setSettings({ ...settings, security: { ...sec, enable_cms_exclusions: e.target.checked } })
+                        }
+                        className="rounded text-gblue"
+                      />
+                      <span>常见 CMS 后台防误报白名单 (WP/Halo/Typecho)</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={sec.geo_allow_spiders !== false}
+                        onChange={(e) =>
+                          setSettings({ ...settings, security: { ...sec, geo_allow_spiders: e.target.checked } })
+                        }
+                        className="rounded text-ggreen"
+                      />
+                      <span>地域封禁豁免真蜘蛛 (SEO)</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={!!sec.auto_block_fake_spider}
+                        onChange={(e) =>
+                          setSettings({ ...settings, security: { ...sec, auto_block_fake_spider: e.target.checked } })
+                        }
+                        className="rounded text-gred"
+                      />
+                      <span>拦截伪装假蜘蛛</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={!!sec.enable_ssh_guard}
+                        onChange={(e) => setSettings({ ...settings, security: { ...sec, enable_ssh_guard: e.target.checked } })}
+                        className="rounded text-gblue"
+                      />
+                      <span>开启 SSH 防爆破监听</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={sec.enable_uptime_check !== false}
+                        onChange={(e) =>
+                          setSettings({ ...settings, security: { ...sec, enable_uptime_check: e.target.checked } })
+                        }
+                        className="rounded text-gblue"
+                      />
+                      <span>开启每 3 分钟主动探活与暗链巡检</span>
+                    </label>
+                  </div>
 
-                <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
-                  <input
-                    type="checkbox"
-                    checked={!!sec.enable_ssh_port_block}
-                    onChange={(e) =>
-                      setSettings({ ...settings, security: { ...sec, enable_ssh_port_block: e.target.checked } })
-                    }
-                    className="rounded text-gblue"
-                  />
-                  <span>启用 SSH 独立端口临时监狱（单次最长限时封禁 1 小时自动恢复，已登录面板 IP 免死）</span>
-                </label>
-
-                <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
-                  <input
-                    type="checkbox"
-                    checked={sec.enable_uptime_check !== false}
-                    onChange={(e) =>
-                      setSettings({ ...settings, security: { ...sec, enable_uptime_check: e.target.checked } })
-                    }
-                    className="rounded text-gblue"
-                  />
-                  <span>启用每 3 分钟站点主动探活与首页暗链篡改扫描</span>
-                </label>
-              </div>
-
-              <div>
-                <label className="block text-gmuted mb-1">首页暗链 / 敏感词篡改告警词库（逗号分隔）</label>
-                <input
-                  value={tamperKeywordsText}
-                  onChange={(e) => setTamperKeywordsText(e.target.value)}
-                  placeholder="澳门新葡京, 博彩, 六合彩, 时时彩"
-                  className="g-input"
-                />
-              </div>
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                    <div>
+                      <label className="block text-gmuted mb-1">CC 瞬时突发容量 (Burst)</label>
+                      <input
+                        type="number"
+                        min={15}
+                        value={sec.cc_burst_capacity || 60}
+                        onChange={(e) =>
+                          setSettings({ ...settings, security: { ...sec, cc_burst_capacity: Number(e.target.value) } })
+                        }
+                        className="g-input font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-gmuted mb-1">CC 允许持续速率 (QPS/IP)</label>
+                      <input
+                        type="number"
+                        min={2}
+                        step="0.5"
+                        value={sec.cc_sustained_qps || 12}
+                        onChange={(e) =>
+                          setSettings({ ...settings, security: { ...sec, cc_sustained_qps: Number(e.target.value) } })
+                        }
+                        className="g-input font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-gmuted mb-1">CC 统计窗 (秒) / 硬阈值</label>
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          type="number"
+                          min={5}
+                          max={120}
+                          value={sec.cc_window_sec || 10}
+                          onChange={(e) =>
+                            setSettings({ ...settings, security: { ...sec, cc_window_sec: Number(e.target.value) } })
+                          }
+                          className="g-input font-mono"
+                        />
+                        <input
+                          type="number"
+                          min={20}
+                          value={sec.cc_threshold_reqs || 120}
+                          onChange={(e) =>
+                            setSettings({ ...settings, security: { ...sec, cc_threshold_reqs: Number(e.target.value) } })
+                          }
+                          className="g-input font-mono"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-gmuted mb-1">单次 WAF 告警分值阈值</label>
+                      <input
+                        type="number"
+                        min={3}
+                        max={25}
+                        value={sec.waf_score_threshold || 5}
+                        onChange={(e) =>
+                          setSettings({ ...settings, security: { ...sec, waf_score_threshold: Number(e.target.value) } })
+                        }
+                        className="g-input font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-gmuted mb-1">TCP SYN_RECV 告警阈值</label>
+                      <input
+                        type="number"
+                        min={32}
+                        value={sec.syn_flood_threshold || 128}
+                        onChange={(e) =>
+                          setSettings({ ...settings, security: { ...sec, syn_flood_threshold: Number(e.target.value) } })
+                        }
+                        className="g-input font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-gmuted mb-1">5 分钟高危 WAF 封禁次数</label>
+                      <input
+                        type="number"
+                        min={1}
+                        value={sec.waf_auto_ban_hits || 5}
+                        onChange={(e) =>
+                          setSettings({ ...settings, security: { ...sec, waf_auto_ban_hits: Number(e.target.value) } })
+                        }
+                        className="g-input font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-gmuted mb-1">5 分钟 SSH 失败封禁次数</label>
+                      <input
+                        type="number"
+                        min={2}
+                        value={sec.ssh_max_fails || 5}
+                        onChange={(e) =>
+                          setSettings({ ...settings, security: { ...sec, ssh_max_fails: Number(e.target.value) } })
+                        }
+                        className="g-input font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-gmuted mb-1">暗链篡改关键词（逗号分隔）</label>
+                      <input
+                        value={tamperKeywordsText}
+                        onChange={(e) => setTamperKeywordsText(e.target.value)}
+                        placeholder="博彩, 六合彩"
+                        className="g-input"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="pt-2 flex justify-end">
               <button type="submit" disabled={saving} className="g-btn-primary">
                 <Save className="w-4 h-4" />
-                保存内置防御引擎策略
+                保存防御策略
               </button>
             </div>
           </form>
@@ -1580,7 +1765,7 @@ export const SettingsPage: React.FC<{
         </div>
       )}
 
-      {/* TAB 3: Baota Compatibility & CDN Real-IP Accuracy (#4, #7) */}
+      {/* TAB 3: Web Server (Nginx / Apache), Baota/Native Linux Compat, CDN Real-IP & Panel Domain Binding */}
       {tab === 'baota_cdn' && (
         <div className="space-y-5 text-xs">
           {settings.trusted_cdn && btEnv.direct_cdn_hits >= 20 && !btEnv.cdn_realip_active && (
@@ -1589,75 +1774,205 @@ export const SettingsPage: React.FC<{
                 <AlertTriangle className="w-5 h-5 text-[#B06000] shrink-0 mt-0.5" />
                 <div>
                   <div className="font-semibold text-gtext text-sm">
-                    检测到您的网站套用了 CDN，但宿主机 Nginx 尚未配置 real_ip 透传（已捕获 {btEnv.direct_cdn_hits} 次 CDN 节点直连日志）
+                    检测到网站套用了 CDN，但宿主机尚未启用 real_ip 透传（已捕获 {btEnv.direct_cdn_hits} 次 CDN 节点直连日志）
                   </div>
                   <div className="text-gmuted mt-0.5">
-                    Trace 已自动保护所有已知 CDN 边缘节点永不被防火墙误封！建议开启下方「宝塔 CDN real_ip 独立配置」，让 Nginx 底层日志也直接记录真实访客 IP。
+                    Trace 已自动保护已知 CDN 节点不被误封；建议启用独立 CDN real_ip 配置，让 Web 底层日志也直接记录真实访客 IP。
                   </div>
                 </div>
               </div>
-              {btEnv.detected && (
+              {(btEnv.nginx_detected || btEnv.apache_detected || btEnv.detected) && (
                 <button
                   type="button"
                   onClick={() => handleToggleBaotaCDNRealIP(true)}
                   className="g-btn-primary shrink-0"
                 >
-                  一键为宝塔开启 CDN 真实 IP 透传
+                  一键启用 CDN 真实 IP 透传
                 </button>
               )}
             </div>
           )}
 
+          {/* Card 1: Panel Domain Binding & Reverse Proxy */}
+          <form onSubmit={requestSaveConfirmation} className="g-card p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gdivider pb-3">
+              <div className="flex items-center gap-2">
+                <Globe className="w-4 h-4 text-gblue" />
+                <div>
+                  <h3 className="text-sm font-semibold text-gtext">面板域名绑定与反向代理（上线域名访问）</h3>
+                  <p className="text-gmuted mt-0.5">
+                    新装默认支持 IP:端口访问；正式上线后可绑定专属域名，并一键生成 Nginx / Apache 反向代理配置
+                  </p>
+                </div>
+              </div>
+              <span
+                className={`px-3 py-1 rounded-full font-semibold ${
+                  btEnv.panel_proxy_active ? 'bg-ggreen-tint text-ggreen' : 'bg-gsurface text-gmuted'
+                }`}
+              >
+                {btEnv.panel_proxy_active ? '✓ 域名反代已注入' : settings.panel_domain ? `已绑定 ${settings.panel_domain}` : '当前为 IP:端口模式'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-gmuted mb-1 font-medium">面板绑定域名</label>
+                <input
+                  value={settings.panel_domain || ''}
+                  onChange={(e) => setSettings({ ...settings, panel_domain: e.target.value })}
+                  placeholder="例如 trace.yourdomain.com"
+                  className="g-input font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-gmuted mb-1">SSL 证书路径（留空自动查找宝塔/Let&apos;s Encrypt）</label>
+                <input
+                  value={proxySSL.cert}
+                  onChange={(e) => setProxySSL({ ...proxySSL, cert: e.target.value })}
+                  placeholder="留空自动识别 fullchain.pem"
+                  className="g-input font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-gmuted mb-1">SSL 私钥路径（留空自动查找）</label>
+                <input
+                  value={proxySSL.key}
+                  onChange={(e) => setProxySSL({ ...proxySSL, key: e.target.value })}
+                  placeholder="留空自动识别 privkey.pem"
+                  className="g-input font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-gsurface p-3.5 rounded-xl border border-gdivider">
+              <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!settings.panel_domain?.trim()}
+                  checked={!!settings.block_direct_ip && !!settings.panel_domain?.trim()}
+                  onChange={(e) => setSettings({ ...settings, block_direct_ip: e.target.checked })}
+                  className="rounded text-gred"
+                />
+                <span>
+                  禁止通过裸 IP 直连访问面板（仅放行绑定域名与本机回环；应急恢复命令 <code className="font-mono bg-white px-1 rounded">trace domain-off</code>）
+                </span>
+              </label>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {(btEnv.nginx_detected || btEnv.apache_detected) && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleTogglePanelProxy(true)}
+                      className="g-btn-secondary !border-gblue/40 !text-gblue hover:!bg-gblue-tint"
+                    >
+                      一键生成 Nginx / Apache 域名反代
+                    </button>
+                    {btEnv.panel_proxy_active && (
+                      <button
+                        type="button"
+                        onClick={() => handleTogglePanelProxy(false)}
+                        className="g-btn-secondary !border-gred/40 !text-gred"
+                      >
+                        移除反代配置
+                      </button>
+                    )}
+                  </>
+                )}
+                <button type="submit" disabled={saving} className="g-btn-primary">
+                  <Save className="w-4 h-4" />
+                  保存域名设置
+                </button>
+              </div>
+            </div>
+
+            {(baotaStatus?.nginx_panel_proxy_snippet || baotaStatus?.apache_panel_proxy_snippet) && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-gmuted font-medium">域名反向代理参考配置（支持 Nginx 与 Apache）</span>
+                  <div className="inline-flex rounded-lg border border-gborder overflow-hidden text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setCdnServerTab('nginx')}
+                      className={`px-2.5 py-1 ${cdnServerTab === 'nginx' ? 'bg-gblue text-white font-semibold' : 'bg-white text-gmuted'}`}
+                    >
+                      Nginx
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCdnServerTab('apache')}
+                      className={`px-2.5 py-1 ${cdnServerTab === 'apache' ? 'bg-gblue text-white font-semibold' : 'bg-white text-gmuted'}`}
+                    >
+                      Apache
+                    </button>
+                  </div>
+                </div>
+                <pre className="bg-[#202124] text-[#E8EAED] rounded-xl p-4 font-mono text-[11px] overflow-x-auto max-h-52">
+                  {cdnServerTab === 'apache'
+                    ? baotaStatus.apache_panel_proxy_snippet
+                    : baotaStatus.nginx_panel_proxy_snippet}
+                </pre>
+              </div>
+            )}
+          </form>
+
+          {/* Card 2: Web Environment (Baota + Native Linux, Nginx + Apache) & CDN Real-IP */}
           <form onSubmit={requestSaveConfirmation} className="g-card p-6 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gdivider pb-3">
               <div>
-                <h3 className="text-sm font-semibold text-gtext">宝塔面板 (bt.cn) 零冲突共生与 CDN 真实 IP 溯源配置</h3>
+                <h3 className="text-sm font-semibold text-gtext">Web 运行环境适配（Nginx / Apache）与 CDN 真实 IP 溯源</h3>
                 <p className="text-gmuted mt-0.5">
-                  自动检测服务器宝塔环境，隔离面板端口与 SSH 端口，支持 Cloudflare / 国内外公有云 CDN 从右向左可信剥离真实访客 IP
+                  自动兼容宝塔面板及无宝塔的原生 Linux 环境（Ubuntu / Debian / CentOS / Rocky），支持 Nginx 与 Apache 独立零侵入配置
                 </p>
               </div>
               <span
                 className={`px-3 py-1 rounded-full font-semibold ${
-                  btEnv.detected ? 'bg-ggreen-tint text-ggreen' : 'bg-gsurface text-gmuted'
+                  btEnv.detected ? 'bg-ggreen-tint text-ggreen' : 'bg-gblue-tint text-gblue'
                 }`}
               >
-                {btEnv.detected ? `✓ 已检测到宝塔面板 (端口 ${btEnv.panel_port || '-'})` : '未检测到 /www/server/panel'}
+                {btEnv.detected
+                  ? `宝塔面板模式 (端口 ${btEnv.panel_port || '-'})`
+                  : '原生 Linux 模式（无宝塔依赖）'}
               </span>
             </div>
 
-            {btEnv.detected && (
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 bg-gsurface p-4 rounded-xl border border-gdivider">
-                <div>
-                  <div className="text-gmuted">宝塔面板端口 (自动避让)</div>
-                  <div className="font-mono font-semibold text-gtext mt-0.5">{btEnv.panel_port || '-'}</div>
-                </div>
-                <div>
-                  <div className="text-gmuted">SSH 远程端口 (永不封禁)</div>
-                  <div className="font-mono font-semibold text-gtext mt-0.5">{btEnv.ssh_port || 22}</div>
-                </div>
-                <div>
-                  <div className="text-gmuted">宝塔站点配置目录</div>
-                  <div className="font-mono text-gtext mt-0.5 truncate">{btEnv.vhost_dir}</div>
-                </div>
-                <div>
-                  <div className="text-gmuted">CDN real_ip 独立文件状态</div>
-                  <div className={`font-semibold mt-0.5 ${btEnv.cdn_realip_active ? 'text-ggreen' : 'text-gmuted'}`}>
-                    {btEnv.cdn_realip_active ? '✓ 已激活透传' : '未注入'}
-                  </div>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 bg-gsurface p-4 rounded-xl border border-gdivider">
+              <div>
+                <div className="text-gmuted">Nginx 环境</div>
+                <div className={`font-mono font-semibold mt-0.5 truncate ${btEnv.nginx_detected ? 'text-ggreen' : 'text-gmuted'}`}>
+                  {btEnv.nginx_detected ? btEnv.nginx_conf_dir || '已检测' : '未安装'}
                 </div>
               </div>
-            )}
+              <div>
+                <div className="text-gmuted">Apache 环境</div>
+                <div className={`font-mono font-semibold mt-0.5 truncate ${btEnv.apache_detected ? 'text-ggreen' : 'text-gmuted'}`}>
+                  {btEnv.apache_detected ? btEnv.apache_conf_dir || '已检测' : '未安装'}
+                </div>
+              </div>
+              <div>
+                <div className="text-gmuted">SSH 端口（自动保护）</div>
+                <div className="font-mono font-semibold text-gtext mt-0.5">{btEnv.ssh_port || 22}</div>
+              </div>
+              <div>
+                <div className="text-gmuted">CDN real_ip 状态</div>
+                <div className={`font-semibold mt-0.5 ${btEnv.cdn_realip_active ? 'text-ggreen' : 'text-gmuted'}`}>
+                  {btEnv.cdn_realip_active ? '✓ 已激活透传' : '未注入'}
+                </div>
+              </div>
+            </div>
 
             <div className="flex flex-wrap gap-6">
-              <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={!!settings.baota_compat_mode}
-                  onChange={(e) => setSettings({ ...settings, baota_compat_mode: e.target.checked })}
-                  className="rounded text-ggreen"
-                />
-                <span>启用宝塔面板深度兼容模式（自动过滤 0.default / phpmyadmin 内部站点，0 历史日志回放）</span>
-              </label>
+              {btEnv.detected && (
+                <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={!!settings.baota_compat_mode}
+                    onChange={(e) => setSettings({ ...settings, baota_compat_mode: e.target.checked })}
+                    className="rounded text-ggreen"
+                  />
+                  <span>启用宝塔面板共生兼容模式（跳过 0.default / phpmyadmin 内部站点）</span>
+                </label>
+              )}
 
               <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
                 <input
@@ -1666,13 +1981,13 @@ export const SettingsPage: React.FC<{
                   onChange={(e) => setSettings({ ...settings, trusted_cdn: e.target.checked })}
                   className="rounded text-gblue"
                 />
-                <span>启用可信 CDN 右起逐跳剥离提取真实客户端 IP（防止攻击者伪造 X-Forwarded-For 绕过封禁）</span>
+                <span>启用可信 CDN 右起逐跳剥离提取真实客户端 IP（防伪造 X-Forwarded-For）</span>
               </label>
             </div>
 
             <div>
               <label className="block text-gmuted mb-1">
-                自定义补充 CDN 回源 IP / CIDR 网段（已内置 Cloudflare 全量 IPv4/IPv6 与常见云厂商网段；如有自建反代、腾讯云 EO、阿里云全站加速回源段可在此补充，逗号或换行分隔）
+                自定义补充 CDN 回源 IP / CIDR 网段（已内置 Cloudflare 等常见公有云段，逗号或换行分隔）
               </label>
               <textarea
                 rows={3}
@@ -1684,7 +1999,7 @@ export const SettingsPage: React.FC<{
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-              {btEnv.detected ? (
+              {btEnv.nginx_detected || btEnv.apache_detected || btEnv.detected ? (
                 <div className="flex items-center gap-2">
                   {btEnv.cdn_realip_active ? (
                     <button
@@ -1692,7 +2007,7 @@ export const SettingsPage: React.FC<{
                       onClick={() => handleToggleBaotaCDNRealIP(false)}
                       className="g-btn-secondary !border-gred/40 !text-gred"
                     >
-                      移除宝塔 Nginx CDN real_ip 独立配置
+                      移除 Nginx / Apache CDN real_ip 配置
                     </button>
                   ) : (
                     <button
@@ -1701,55 +2016,74 @@ export const SettingsPage: React.FC<{
                       className="g-btn-secondary !border-ggreen/40 !text-ggreen hover:!bg-ggreen-tint"
                     >
                       <CheckCircle2 className="w-4 h-4" />
-                      一键向宝塔 Nginx 注入 CDN real_ip 配置 (nginx -t 安全预检)
+                      一键注入 Nginx / Apache CDN real_ip 配置（自动语法预检）
                     </button>
                   )}
                 </div>
               ) : (
-                <div className="text-gmuted">非宝塔环境可复制下方配置片段放入 Nginx http 块中使用</div>
+                <div className="text-gmuted">当前环境未检测到本地 Nginx/Apache，可复制下方片段手动部署</div>
               )}
 
               <button type="submit" disabled={saving} className="g-btn-primary">
                 <Save className="w-4 h-4" />
-                保存宝塔与 CDN 配置
+                保存 CDN 配置
               </button>
             </div>
           </form>
 
-          {baotaStatus?.snippet && (
+          {(baotaStatus?.snippet || baotaStatus?.apache_cdn_snippet) && (
             <div className="g-card p-6 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-semibold text-gtext">
-                  标准 Nginx <code className="font-mono">ngx_http_realip_module</code> 配置参考预览（独立文件零侵入）
+                  CDN 真实 IP 透传参考配置（{cdnServerTab === 'apache' ? 'Apache mod_remoteip' : 'Nginx real_ip'}）
                 </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(baotaStatus.snippet);
-                    setCopiedCDN(true);
-                    setTimeout(() => setCopiedCDN(false), 1800);
-                  }}
-                  className="inline-flex items-center gap-1 text-gblue hover:underline"
-                >
-                  {copiedCDN ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  {copiedCDN ? '已复制片段' : '复制配置片段'}
-                </button>
+                <div className="flex items-center gap-3">
+                  <div className="inline-flex rounded-lg border border-gborder overflow-hidden text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setCdnServerTab('nginx')}
+                      className={`px-2.5 py-1 ${cdnServerTab === 'nginx' ? 'bg-gblue text-white font-semibold' : 'bg-white text-gmuted'}`}
+                    >
+                      Nginx
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCdnServerTab('apache')}
+                      className={`px-2.5 py-1 ${cdnServerTab === 'apache' ? 'bg-gblue text-white font-semibold' : 'bg-white text-gmuted'}`}
+                    >
+                      Apache
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const txt = cdnServerTab === 'apache' ? baotaStatus.apache_cdn_snippet : baotaStatus.snippet;
+                      navigator.clipboard.writeText(txt || '');
+                      setCopiedCDN(true);
+                      setTimeout(() => setCopiedCDN(false), 1800);
+                    }}
+                    className="inline-flex items-center gap-1 text-gblue hover:underline"
+                  >
+                    {copiedCDN ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedCDN ? '已复制' : '复制'}
+                  </button>
+                </div>
               </div>
               <pre className="bg-[#202124] text-[#E8EAED] rounded-xl p-4 font-mono text-[11px] overflow-x-auto max-h-60">
-                {baotaStatus.snippet}
+                {cdnServerTab === 'apache' ? baotaStatus.apache_cdn_snippet : baotaStatus.snippet}
               </pre>
             </div>
           )}
 
-          {/* Baota Nginx Standalone Emergency Connection Limit Shield (v2.3.0) */}
+          {/* Standalone Emergency Connection Limit Shield (Nginx + Apache) */}
           <div className="g-card p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gdivider pb-3">
               <div>
                 <h3 className="text-sm font-semibold text-gtext">
-                  宝塔 Nginx 独立并发连接护盾 (<code className="font-mono">00_trace_emergency_limit.conf</code>)
+                  Web 入口并发连接 / 慢连接护盾 (<code className="font-mono">00_trace_emergency_limit.conf</code>)
                 </h3>
                 <p className="text-gmuted mt-0.5">
-                  极端 CC 洪泛/慢连接攻击下在 Nginx 入口层限制单 IP 并发连接数，保护 PHP-FPM/后端不崩溃；写入独立文件绝不碰站点配置，内置 <code className="font-mono">nginx -t</code> 预检失败秒级回滚
+                  同时适配 Nginx (<code className="font-mono">limit_conn</code>) 与 Apache (<code className="font-mono">mod_reqtimeout</code>)，写入独立文件并自动语法预检，失败秒级回滚
                 </p>
               </div>
               <span
@@ -1763,7 +2097,7 @@ export const SettingsPage: React.FC<{
 
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
-                <span className="text-gmuted">单 IP 最大并发连接数上限:</span>
+                <span className="text-gmuted">Nginx 单 IP 最大并发连接上限:</span>
                 <input
                   type="number"
                   min={15}
@@ -1772,17 +2106,17 @@ export const SettingsPage: React.FC<{
                   onChange={(e) => setEmergencyPerIP(Number(e.target.value))}
                   className="g-input !w-24 font-mono !py-1.5 text-center"
                 />
-                <span className="text-gmuted">（推荐 40，正常浏览器约 6~12 并发，零误伤）</span>
+                <span className="text-gmuted">（推荐 40）</span>
               </div>
 
-              {btEnv.detected ? (
+              {btEnv.nginx_detected || btEnv.apache_detected || btEnv.detected ? (
                 btEnv.emergency_limit_active ? (
                   <button
                     type="button"
                     onClick={() => handleToggleBaotaEmergencyLimit(false)}
                     className="g-btn-secondary !border-gred/40 !text-gred"
                   >
-                    移除宝塔 Nginx 并发护盾
+                    移除并发护盾
                   </button>
                 ) : (
                   <button
@@ -1791,17 +2125,19 @@ export const SettingsPage: React.FC<{
                     className="g-btn-primary"
                   >
                     <CheckCircle2 className="w-4 h-4" />
-                    一键启用宝塔并发连接护盾 (nginx -t 安全预检)
+                    一键启用并发连接护盾
                   </button>
                 )
               ) : (
-                <span className="text-gmuted">非宝塔环境可参考下方独立配置片段</span>
+                <span className="text-gmuted">未检测到本地 Web 服务，可参考下方片段</span>
               )}
             </div>
 
-            {baotaStatus?.emergency_limit_snippet && (
+            {(baotaStatus?.emergency_limit_snippet || baotaStatus?.apache_emergency_snippet) && (
               <pre className="bg-[#202124] text-[#E8EAED] rounded-xl p-4 font-mono text-[11px] overflow-x-auto max-h-44">
-                {baotaStatus.emergency_limit_snippet}
+                {cdnServerTab === 'apache'
+                  ? baotaStatus.apache_emergency_snippet
+                  : baotaStatus.emergency_limit_snippet}
               </pre>
             )}
           </div>
@@ -2083,10 +2419,117 @@ export const SettingsPage: React.FC<{
             />
           </div>
 
-          <div className="pt-2 flex justify-end gap-2.5">
+          {/* Real-Time Email Security Alerts */}
+          <div className="bg-gsurface p-4 rounded-2xl border border-gdivider space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-sm font-semibold text-gtext">实时邮件安全警报（内置冷却与每小时防刷屏上限）</div>
+                <div className="text-[11px] text-gmuted mt-0.5">
+                  复用上方 SMTP 发信通道；当发生高危安全事件时立即发送邮件提醒
+                </div>
+              </div>
+              <label className="inline-flex items-center gap-2 font-semibold text-gred cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={!!smtp.alert_enabled}
+                  onChange={(e) => setSettings({ ...settings, smtp: { ...smtp, alert_enabled: e.target.checked } })}
+                  className="rounded text-gred"
+                />
+                <span>开启邮件安全警报</span>
+              </label>
+            </div>
+
+            <div className="flex flex-wrap gap-4">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={smtp.alert_on_malware !== false}
+                  onChange={(e) => setSettings({ ...settings, smtp: { ...smtp, alert_on_malware: e.target.checked } })}
+                />
+                <span>木马检测与自动隔离</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={smtp.alert_on_auto_ban !== false}
+                  onChange={(e) => setSettings({ ...settings, smtp: { ...smtp, alert_on_auto_ban: e.target.checked } })}
+                />
+                <span>评分 / CC 自动封禁</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={smtp.alert_on_ssh_brute !== false}
+                  onChange={(e) => setSettings({ ...settings, smtp: { ...smtp, alert_on_ssh_brute: e.target.checked } })}
+                />
+                <span>SSH 暴力破解</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={smtp.alert_on_uptime_tamper !== false}
+                  onChange={(e) =>
+                    setSettings({ ...settings, smtp: { ...smtp, alert_on_uptime_tamper: e.target.checked } })
+                  }
+                />
+                <span>站点宕机与暗链篡改</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={smtp.alert_on_ssl_expiry !== false}
+                  onChange={(e) => setSettings({ ...settings, smtp: { ...smtp, alert_on_ssl_expiry: e.target.checked } })}
+                />
+                <span>SSL 证书到期预警</span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="md:col-span-1">
+                <label className="block text-gmuted mb-1">警报专用收件人（留空复用上方邮箱）</label>
+                <input
+                  value={smtpAlertToText}
+                  onChange={(e) => setSmtpAlertToText(e.target.value)}
+                  placeholder="留空默认发给报表收件人"
+                  className="g-input font-mono bg-white"
+                />
+              </div>
+              <div>
+                <label className="block text-gmuted mb-1">同类警报冷却 (秒，推荐 600)</label>
+                <input
+                  type="number"
+                  min={60}
+                  value={smtp.alert_cooldown_sec || 600}
+                  onChange={(e) =>
+                    setSettings({ ...settings, smtp: { ...smtp, alert_cooldown_sec: Number(e.target.value) } })
+                  }
+                  className="g-input font-mono bg-white"
+                />
+              </div>
+              <div>
+                <label className="block text-gmuted mb-1">每小时最大发信数（防封号）</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={smtp.alert_max_per_hour || 12}
+                  onChange={(e) =>
+                    setSettings({ ...settings, smtp: { ...smtp, alert_max_per_hour: Number(e.target.value) } })
+                  }
+                  className="g-input font-mono bg-white"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="pt-2 flex flex-wrap justify-end gap-2.5">
+            <button type="button" onClick={handleTestSMTPAlert} disabled={testingSMTPAlert} className="g-btn-secondary">
+              <BellRing className="w-4 h-4 text-gred" />
+              {testingSMTPAlert ? '发送中...' : '发送警报测试邮件'}
+            </button>
             <button type="button" onClick={handleTestSMTP} disabled={testingSMTP} className="g-btn-secondary">
               <Send className="w-4 h-4 text-gblue" />
-              {testingSMTP ? '发送中...' : '发送测试邮件'}
+              {testingSMTP ? '发送中...' : '发送报表测试邮件'}
             </button>
             <button type="submit" disabled={saving} className="g-btn-primary">
               <Save className="w-4 h-4" />
@@ -2276,7 +2719,7 @@ export const SettingsPage: React.FC<{
                       GitHub 仓库一键在线平滑更新 ({upd.repo || 'TraceTL/Trace-SUR'})
                     </h3>
                   </div>
-                  <span className="text-[11px] font-mono text-gmuted">当前 v{sysInfo?.version || '2.3.2'}</span>
+                  <span className="text-[11px] font-mono text-gmuted">当前 v{sysInfo?.version || '2.4.0'}</span>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   <div>
@@ -2389,7 +2832,34 @@ export const SettingsPage: React.FC<{
             </div>
           </div>
 
-          {/* 2FA TOTP Two-Factor Authentication Card (v2.3.0) */}
+          {/* Config & Defense Rules JSON Backup / Restore Card */}
+          <div className="g-card p-6 flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h3 className="text-sm font-semibold text-gtext">面板配置、站点与防御规则一键备份 / 恢复</h3>
+              <p className="text-gmuted mt-0.5">
+                导出 JSON 备份不包含管理员密码与 2FA 密钥；迁移服务器或重装面板时可一键还原全部站点、白名单与自定义规则
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button type="button" onClick={handleExportBackup} className="g-btn-secondary">
+                <Download className="w-4 h-4 text-gblue" />
+                导出 JSON 备份
+              </button>
+              <label className="g-btn-primary cursor-pointer">
+                <Upload className="w-4 h-4" />
+                <span>{restoringBackup ? '正在恢复...' : '导入 JSON 恢复'}</span>
+                <input
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={handleImportBackup}
+                  disabled={restoringBackup}
+                  className="hidden"
+                />
+              </label>
+            </div>
+          </div>
+
+          {/* 2FA TOTP Two-Factor Authentication Card */}
           <div className="g-card p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gdivider pb-3">
               <div className="flex items-center gap-2">

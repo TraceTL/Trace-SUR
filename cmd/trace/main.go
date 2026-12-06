@@ -22,6 +22,7 @@ import (
 
 	"trace-panel/assets"
 	"trace-panel/internal/api"
+	"trace-panel/internal/baota"
 	"trace-panel/internal/collector"
 	"trace-panel/internal/enricher"
 	"trace-panel/internal/firewall"
@@ -79,6 +80,9 @@ func main() {
 			return
 		case "2fa-off":
 			disable2FACLI(defaultDataDir())
+			return
+		case "domain-off":
+			disableDomainCLI(defaultDataDir())
 			return
 		}
 	}
@@ -331,9 +335,10 @@ func runInteractiveCLI(dataDir string) {
 		fmt.Println("  (8) 一键检查并在线更新 Trace 到最新版本")
 		fmt.Println("  (9) 一键卸载 Trace 面板")
 		fmt.Println("  (10) 紧急关闭面板 2FA 手机动态口令 (trace 2fa-off)")
+		fmt.Println("  (11) 紧急解除面板域名绑定与恢复 IP 访问 (trace domain-off)")
 		fmt.Println("  (0) 退出菜单")
 		fmt.Println("========================================================")
-		fmt.Print("请输入功能编号 [0-10]: ")
+		fmt.Print("请输入功能编号 [0-11]: ")
 
 		choice, _ := reader.ReadString('\n')
 		choice = strings.TrimSpace(choice)
@@ -386,6 +391,9 @@ func runInteractiveCLI(dataDir string) {
 			}
 		case "10":
 			disable2FACLI(dataDir)
+			restartSystemdQuiet()
+		case "11":
+			disableDomainCLI(dataDir)
 			restartSystemdQuiet()
 		case "0", "q", "exit":
 			return
@@ -578,12 +586,34 @@ func disable2FACLI(dataDir string) {
 	fmt.Println("✅ 面板 2FA 手机动态口令已紧急关闭（现可仅凭账号密码登录，重启服务后立即生效）。")
 }
 
+func disableDomainCLI(dataDir string) {
+	store, err := storage.NewEngine(dataDir)
+	if err != nil {
+		fmt.Printf("错误: %v\n", err)
+		return
+	}
+	defer store.Close()
+	s := store.GetSettings()
+	s.PanelDomain = ""
+	s.BlockDirectIP = false
+	s.BindLocalOnly = false
+	if err := store.SaveSettings(s); err != nil {
+		fmt.Printf("保存失败: %v\n", err)
+		return
+	}
+	baota.CleanupPanelDomainProxyFiles()
+	fmt.Println("✅ 已解除面板域名绑定、恢复公网 IP:端口访问并清理独立反代文件（重启服务后立即生效）。")
+}
+
 func uninstallCLI(dataDir string, removeData bool) {
 	fmt.Println("正在停止服务并清理专用防火墙规则链...")
 	cleanupFirewallCLI(dataDir)
+	baota.CleanupPanelDomainProxyFiles()
 	// Also remove Baota CDN real_ip & emergency limit standalone helpers if present
 	_ = os.Remove("/www/server/panel/vhost/nginx/00_trace_cdn_realip.conf")
 	_ = os.Remove("/www/server/panel/vhost/nginx/00_trace_emergency_limit.conf")
+	_ = os.Remove("/www/server/panel/vhost/apache/00_trace_cdn_realip.conf")
+	_ = os.Remove("/www/server/panel/vhost/apache/00_trace_emergency_limit.conf")
 	_ = exec.Command("systemctl", "stop", "trace-panel").Run()
 	_ = exec.Command("systemctl", "disable", "trace-panel").Run()
 	_ = os.Remove("/etc/systemd/system/trace-panel.service")

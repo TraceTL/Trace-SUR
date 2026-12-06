@@ -10,8 +10,10 @@ type PanelSettings struct {
 	BaotaCDNRealIPEnabled bool           `json:"baota_cdn_realip_enabled"`
 	CustomCDNBlocks       []string       `json:"custom_cdn_blocks"`
 	ListenAddr            string         `json:"listen_addr"`
-	BindLocalOnly         bool           `json:"bind_local_only"` // 127.0.0.1 only (for Baota Nginx reverse proxy)
+	BindLocalOnly         bool           `json:"bind_local_only"` // 127.0.0.1 only (for Nginx/Apache reverse proxy)
 	Port                  int            `json:"port"`
+	PanelDomain           string         `json:"panel_domain"`    // Optional bound domain (empty = IP:Port access)
+	BlockDirectIP         bool           `json:"block_direct_ip"` // Reject raw public IP Host access when PanelDomain is set
 	SecurityEntrance      string         `json:"security_entrance"`
 	AdminUser             string         `json:"admin_user"`
 	PasswordHash          string         `json:"-"`
@@ -71,10 +73,14 @@ type SecurityPolicy struct {
 	EmergencyPauseAllBans bool     `json:"emergency_pause_all_bans"`
 	UnderAttackQPS        float64  `json:"under_attack_qps"`        // Default 150 req/s
 	UnderAttackCPU        float64  `json:"under_attack_cpu"`        // Default 85%
-	EnableCloudRules      bool     `json:"enable_cloud_rules"`      // Auto hot-update Cloud CVE & OWASP CRS feed
-	CloudRuleFeedURL      string   `json:"cloud_rule_feed_url"`     // Optional custom mirror URL
-	EnableWebshellScan    bool     `json:"enable_webshell_scan"`    // Read-only /www/wwwroot webshell monitor
-	WebshellDirs          []string `json:"webshell_dirs"`           // Default ["/www/wwwroot"]
+	EnableCloudRules       bool     `json:"enable_cloud_rules"`       // Auto hot-update Cloud CVE & OWASP CRS feed
+	CloudRuleFeedURL       string   `json:"cloud_rule_feed_url"`      // Optional custom mirror URL
+	EnableWebshellScan     bool     `json:"enable_webshell_scan"`     // Webroot webshell monitor
+	WebshellDirs           []string `json:"webshell_dirs"`            // Monitored directories (auto-includes site roots)
+	BanScoreThreshold      int      `json:"ban_score_threshold"`      // 10-min rolling risk score threshold (default 10)
+	EnableTieredAutoBan    bool     `json:"enable_tiered_auto_ban"`   // 15m -> 2h -> 24h -> 7d progressive auto-ban
+	EnablePHPProtection    bool     `json:"enable_php_protection"`    // HTTP-layer PHP injection & upload protection
+	AutoQuarantineWebshell bool     `json:"auto_quarantine_webshell"` // Auto-quarantine critical backdoors into vault
 }
 
 // WebhookConfig configures instant push alerts across Telegram, WeCom, DingTalk, and Feishu.
@@ -164,6 +170,13 @@ type BaotaEnvStatus struct {
 	EmergencyLimitConfPath string `json:"emergency_limit_conf_path"`
 	EmergencyLimitActive   bool   `json:"emergency_limit_active"`
 	DirectCDNHits          int64  `json:"direct_cdn_hits"`
+	WebServer              string `json:"web_server"` // "nginx" | "apache" | "both" | "none"
+	NginxDetected          bool   `json:"nginx_detected"`
+	ApacheDetected         bool   `json:"apache_detected"`
+	NginxConfDir           string `json:"nginx_conf_dir"`
+	ApacheConfDir          string `json:"apache_conf_dir"`
+	PanelProxyConfPath     string `json:"panel_proxy_conf_path"`
+	PanelProxyActive       bool   `json:"panel_proxy_active"`
 }
 
 // AdminAuditEntry records panel logins, 2FA events, emergency toggles, and configuration changes.
@@ -177,19 +190,47 @@ type AdminAuditEntry struct {
 	Status    string `json:"status"` // "ok" | "fail" | "warn"
 }
 
-// WebshellFinding records a read-only detected suspicious script under webroot directories.
+// WebshellFinding records a detected suspicious script under webroot directories.
 type WebshellFinding struct {
-	ID         string `json:"id"`
-	FilePath   string `json:"file_path"`
-	RuleName   string `json:"rule_name"`
-	Severity   string `json:"severity"`
-	Snippet    string `json:"snippet"`
-	ModTime    int64  `json:"mod_time"`
-	SizeBytes  int64  `json:"size_bytes"`
-	DetectedAt int64  `json:"detected_at"`
+	ID           string `json:"id"`
+	FilePath     string `json:"file_path"`
+	RuleName     string `json:"rule_name"`
+	Severity     string `json:"severity"`
+	Snippet      string `json:"snippet"`
+	SHA256       string `json:"sha256,omitempty"`
+	Status       string `json:"status"` // "active" | "quarantined" | "restored" | "whitelisted"
+	QuarantineID string `json:"quarantine_id,omitempty"`
+	ModTime      int64  `json:"mod_time"`
+	SizeBytes    int64  `json:"size_bytes"`
+	DetectedAt   int64  `json:"detected_at"`
 }
 
-// CloudRulesStatus describes the live ProjectDiscovery Nuclei + OWASP CRS + Baseline rule engine state.
+// QuarantineRecord stores metadata of a file isolated into the server quarantine vault (never deleted without admin action).
+type QuarantineRecord struct {
+	ID            string `json:"id"`
+	OrigPath      string `json:"orig_path"`
+	VaultPath     string `json:"vault_path"`
+	SHA256        string `json:"sha256"`
+	FileMode      uint32 `json:"file_mode"`
+	SizeBytes     int64  `json:"size_bytes"`
+	RuleName      string `json:"rule_name"`
+	Severity      string `json:"severity"`
+	Snippet       string `json:"snippet"`
+	QuarantinedAt int64  `json:"quarantined_at"`
+	Status        string `json:"status"` // "quarantined" | "restored"
+	AutoAction    bool   `json:"auto_action"`
+}
+
+// FileWhitelistEntry exempts a trusted file path or SHA256 digest from malware scanning and quarantine.
+type FileWhitelistEntry struct {
+	ID        string `json:"id"`
+	MatchType string `json:"match_type"` // "path" | "sha256"
+	Value     string `json:"value"`
+	Remark    string `json:"remark"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+// CloudRulesStatus describes the live ProjectDiscovery Nuclei + OWASP CRS + Malware signature rule engine state.
 type CloudRulesStatus struct {
 	Version        string `json:"version"`
 	RuleCount      int    `json:"rule_count"`
@@ -197,6 +238,8 @@ type CloudRulesStatus struct {
 	NucleiCVEs     int    `json:"nuclei_cves"`
 	NucleiWebRules int    `json:"nuclei_web_rules"`
 	CRSDictCount   int    `json:"crs_dict_count"`
+	MalwareSigs    int    `json:"malware_sigs"`
+	PHPRules       int    `json:"php_rules"`
 	LastSyncAt     int64  `json:"last_sync_at"`
 	Source         string `json:"source"`
 	LastError      string `json:"last_error,omitempty"`
@@ -262,18 +305,27 @@ type FilterRule struct {
 	AutoRefreshSec     int      `json:"auto_refresh_sec"`
 }
 
-// SMTPConfig holds email notification settings for weekly/monthly reports.
+// SMTPConfig holds email notification settings for weekly/monthly reports and real-time security alerts.
 type SMTPConfig struct {
-	Enabled     bool     `json:"enabled"`
-	Host        string   `json:"host"`
-	Port        int      `json:"port"`
-	Username    string   `json:"username"`
-	Password    string   `json:"password"`
-	FromEmail   string   `json:"from_email"`
-	ToEmails    []string `json:"to_emails"`
-	UseTLS      bool     `json:"use_tls"`
-	SendWeekly  bool     `json:"send_weekly"`
-	SendMonthly bool     `json:"send_monthly"`
+	Enabled            bool     `json:"enabled"`
+	Host               string   `json:"host"`
+	Port               int      `json:"port"`
+	Username           string   `json:"username"`
+	Password           string   `json:"password"`
+	FromEmail          string   `json:"from_email"`
+	ToEmails           []string `json:"to_emails"`
+	UseTLS             bool     `json:"use_tls"`
+	SendWeekly         bool     `json:"send_weekly"`
+	SendMonthly        bool     `json:"send_monthly"`
+	AlertEnabled       bool     `json:"alert_enabled"`
+	AlertToEmails      []string `json:"alert_to_emails"`
+	AlertCooldownSec   int      `json:"alert_cooldown_sec"`
+	AlertMaxPerHour    int      `json:"alert_max_per_hour"`
+	AlertOnMalware     bool     `json:"alert_on_malware"`
+	AlertOnAutoBan     bool     `json:"alert_on_auto_ban"`
+	AlertOnSSHBrute    bool     `json:"alert_on_ssh_brute"`
+	AlertOnUptimeTamper bool    `json:"alert_on_uptime_tamper"`
+	AlertOnSSLExpiry   bool     `json:"alert_on_ssl_expiry"`
 }
 
 // NodeInfo represents a monitored server node.
@@ -304,6 +356,8 @@ type Site struct {
 	AccessLogPath   string      `json:"access_log_path"`
 	ErrorLogPath    string      `json:"error_log_path"`
 	ConfFilePath    string      `json:"conf_file_path"`
+	RootDir         string      `json:"root_dir,omitempty"`
+	ServerType      string      `json:"server_type,omitempty"` // "nginx" | "apache"
 	ListenPorts     string      `json:"listen_ports"`
 	SSL             bool        `json:"ssl"`
 	Source          string      `json:"source"`

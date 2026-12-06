@@ -48,7 +48,7 @@ export const SitesPage: React.FC<{
         method: 'POST',
         body: '{}',
       });
-      notify(`只读扫描完成：发现 ${res.scanned} 个 Nginx 站点，新导入 ${res.added} 个站点`);
+      notify(`扫描完成：发现 ${res.scanned} 个 Nginx/Apache 站点，新导入 ${res.added} 个站点`);
       loadSites();
       onSitesChanged();
     } catch (e: any) {
@@ -126,13 +126,13 @@ export const SitesPage: React.FC<{
         <div>
           <h2 className="text-base font-semibold text-gtext">托管网站监控列表（共 {sites.length} 个站点）</h2>
           <p className="text-xs text-gmuted mt-0.5">
-            支持自动只读识别宝塔 / LNMP / 原生 Nginx 站点，也可为任意网站配置独立过滤规则与增强日志
+            支持自动识别宝塔及原生 Linux 下的 Nginx / Apache 站点，可按站点单独配置过滤规则
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button onClick={handleScan} disabled={scanning} className="g-btn-secondary">
             <Radar className="w-4 h-4 text-gblue" />
-            {scanning ? '扫描中...' : '扫描本机 Nginx 站点'}
+            {scanning ? '扫描中...' : '扫描 Nginx / Apache 站点'}
           </button>
           <button onClick={handleSyncGlobal} disabled={syncing} className="g-btn-secondary">
             <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
@@ -171,7 +171,7 @@ export const SitesPage: React.FC<{
               {sites.length === 0 && !loading && (
                 <tr>
                   <td colSpan={11} className="py-16 text-center text-gmuted">
-                    暂未添加监控站点，可点击右上角「扫描本机 Nginx 站点」或「手动添加站点」
+                    暂未添加监控站点，可点击右上角「扫描 Nginx / Apache 站点」或「手动添加站点」
                   </td>
                 </tr>
               )}
@@ -186,6 +186,17 @@ export const SitesPage: React.FC<{
                       >
                         {s.name}
                       </button>
+                      {s.server_type && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase ${
+                            s.server_type === 'apache'
+                              ? 'bg-orange-50 text-orange-700'
+                              : 'bg-emerald-50 text-emerald-700'
+                          }`}
+                        >
+                          {s.server_type}
+                        </span>
+                      )}
                       {s.ssl && (
                         <span className="px-1.5 py-0.5 rounded bg-ggreen-tint text-ggreen text-[10px] font-semibold">
                           HTTPS

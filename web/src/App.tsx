@@ -68,7 +68,7 @@ export const App: React.FC = () => {
   const [initialized, setInitialized] = useState(true);
   const [authed, setAuthed] = useState(false);
   const [username, setUsername] = useState('admin');
-  const [panelVersion, setPanelVersion] = useState('2.3.2');
+  const [panelVersion, setPanelVersion] = useState('2.4.0');
   const [baotaInfo, setBaotaInfo] = useState<any>(null);
   const [autoRefreshSec, setAutoRefreshSec] = useState(10);
 
@@ -246,17 +246,31 @@ export const App: React.FC = () => {
               onManageSites={() => setNav('sites')}
             />
 
-            {baotaInfo?.detected && baotaInfo?.compat_enabled && (
+            {baotaInfo?.detected && baotaInfo?.compat_enabled ? (
               <button
                 type="button"
                 onClick={() => setNav('settings')}
-                title="已自动启用宝塔面板零冲突共生兼容模式"
+                title="已启用宝塔面板共生兼容模式"
                 className="hidden xl:inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-ggreen-tint text-ggreen text-[11px] font-semibold hover:opacity-85 transition"
               >
                 <Layers className="w-3 h-3" />
                 <span>宝塔兼容</span>
               </button>
-            )}
+            ) : (baotaInfo?.nginx_detected || baotaInfo?.apache_detected) ? (
+              <button
+                type="button"
+                onClick={() => setNav('settings')}
+                title="原生 Linux Web 服务模式"
+                className="hidden xl:inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-gblue-tint text-gblue text-[11px] font-semibold hover:opacity-85 transition"
+              >
+                <Layers className="w-3 h-3" />
+                <span>
+                  {[baotaInfo?.nginx_detected ? 'Nginx' : '', baotaInfo?.apache_detected ? 'Apache' : '']
+                    .filter(Boolean)
+                    .join(' + ')}
+                </span>
+              </button>
+            ) : null}
           </div>
         </div>
 

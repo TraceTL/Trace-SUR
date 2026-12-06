@@ -81,7 +81,7 @@ export const BlockIPModal: React.FC<{
       </div>
       <form onSubmit={handleSubmit} className="p-6 space-y-4">
         <div className="bg-gblue-tint/60 border border-gblue/20 rounded-xl p-3 text-xs text-gtext leading-relaxed">
-          零侵入模式：封禁规则直接下发至 Linux 系统防火墙独立集合（<code className="font-mono">trace_drop</code>），绝不修改 Nginx 配置文件，自动豁免管理员当前登录 IP 与白名单网段。
+          通过系统防火墙独立集合（<code className="font-mono">trace_drop</code>）拦截流量，不改动 Web 配置，并自动豁免管理员 IP 与白名单。自动封禁仅采用阶梯时长，手动拉黑支持永久封禁。
         </div>
         <div>
           <label className="block text-xs font-medium text-gmuted mb-1.5">目标 IP 或 CIDR 网段（如 1.2.3.0/24）</label>
@@ -143,7 +143,7 @@ export const SnippetModal: React.FC<{
   onClose: () => void;
 }> = ({ open, siteId = 'all', logPath = '', onClose }) => {
   const [data, setData] = useState<any>(null);
-  const [tab, setTab] = useState<'json_native' | 'openresty_lua'>('json_native');
+  const [tab, setTab] = useState<'json_native' | 'openresty_lua' | 'apache_json'>('json_native');
   const [postMode, setPostMode] = useState<'500_only' | 'all' | 'off'>('500_only');
   const [copiedKey, setCopiedKey] = useState('');
 
@@ -169,13 +169,27 @@ export const SnippetModal: React.FC<{
     setTimeout(() => setCopiedKey(''), 2000);
   };
 
+  const step1Code =
+    tab === 'apache_json'
+      ? data?.apache_json_global
+      : tab === 'openresty_lua'
+      ? data?.openresty_http
+      : data?.native_json_http;
+
+  const step2Code =
+    tab === 'apache_json'
+      ? data?.apache_json_vhost
+      : tab === 'openresty_lua'
+      ? data?.openresty_server
+      : data?.native_json_server;
+
   return (
     <MotionModal open={open} onClose={onClose} maxWidthClass="max-w-3xl">
       <div className="max-h-[86vh] flex flex-col">
         <div className="px-6 py-4 border-b border-gdivider flex items-center justify-between">
           <div className="flex items-center gap-2 text-base font-semibold text-gtext">
             <Code2 className="w-5 h-5 text-gblue" />
-            <span>零侵入 Nginx / OpenResty 增强日志配置生成器</span>
+            <span>Nginx / Apache 增强日志配置生成器</span>
           </div>
           <button onClick={onClose} className="p-1 rounded-full hover:bg-gsurface text-gmuted transition">
             <X className="w-5 h-5" />
@@ -185,14 +199,16 @@ export const SnippetModal: React.FC<{
         <div className="p-6 overflow-y-auto space-y-4">
           <div className="bg-gsurface border border-gdivider rounded-xl p-3.5 text-xs space-y-1">
             <div className="font-medium text-gtext">
-              默认零侵入原则：Trace 面板已可直接解析标准 Nginx 日志；仅当你希望额外记录「客户端源端口、接口耗时、完整转发链、POST 请求原文」时，按需复制下方片段。
+              Trace 默认可直接解析标准 Nginx / Apache 日志；如需额外采集耗时、源端口、转发链或 POST 原文，可按需应用下方配置。
             </div>
             {data?.env && (
               <div className="text-gmuted">
-                宿主机环境检测：
+                环境检测：
                 {data.env.detected
-                  ? ` 已检测到 ${data.env.version} (${data.env.has_lua_module ? '支持 OpenResty/Lua 模块' : '标准原生 Nginx'})`
-                  : ' 未在当前进程环境检测到 Nginx 二进制，默认展示通用方案'}
+                  ? `Nginx (${data.env.version}${data.env.has_lua_module ? ', 支持 Lua' : ''})`
+                  : '未检测到 Nginx'}
+                {' · '}
+                {data.env.apache_detected ? `Apache (${data.env.apache_version || '已安装'})` : '未检测到 Apache'}
               </div>
             )}
           </div>
@@ -203,8 +219,9 @@ export const SnippetModal: React.FC<{
               value={tab}
               onChange={setTab}
               options={[
-                { key: 'json_native', label: '方案 A：原生 Nginx 通用版（零 Lua 依赖）' },
-                { key: 'openresty_lua', label: '方案 B：OpenResty / 宝塔 Lua 深度增强版' },
+                { key: 'json_native', label: 'Nginx 原生 JSON' },
+                { key: 'openresty_lua', label: 'OpenResty / Lua 增强' },
+                { key: 'apache_json', label: 'Apache 2.4 JSON' },
               ]}
             />
 
@@ -224,13 +241,23 @@ export const SnippetModal: React.FC<{
             )}
           </div>
 
+          {tab === 'apache_json' && (
+            <div className="text-xs text-gmuted bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2.5">
+              说明：Apache 2.4 原生 <code className="font-mono">LogFormat</code> 支持微秒耗时（<code className="font-mono">%D</code>）、真实转发 IP 与完整请求头；受限于 Apache 模块架构，原生日志无法直接记录 POST 请求体。
+            </div>
+          )}
+
           {data && (
             <div className="space-y-4">
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-xs font-semibold text-gtext">第一步：全局 http {'{ ... }'} 块配置（只需添加一次）</span>
+                  <span className="text-xs font-semibold text-gtext">
+                    {tab === 'apache_json'
+                      ? '第一步：全局 apache2.conf / httpd.conf 日志格式定义（只需添加一次）'
+                      : '第一步：全局 http { ... } 块配置（只需添加一次）'}
+                  </span>
                   <button
-                    onClick={() => copyText('http', tab === 'json_native' ? data.native_json_http : data.openresty_http)}
+                    onClick={() => copyText('http', step1Code || '')}
                     className="inline-flex items-center gap-1 text-xs text-gblue hover:underline"
                   >
                     {copiedKey === 'http' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
@@ -238,15 +265,19 @@ export const SnippetModal: React.FC<{
                   </button>
                 </div>
                 <pre className="bg-[#202124] text-[#E8EAED] rounded-xl p-4 text-xs font-mono overflow-x-auto leading-relaxed">
-                  {tab === 'json_native' ? data.native_json_http : data.openresty_http}
+                  {step1Code}
                 </pre>
               </div>
 
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-xs font-semibold text-gtext">第二步：对应网站 server {'{ ... }'} 块配置</span>
+                  <span className="text-xs font-semibold text-gtext">
+                    {tab === 'apache_json'
+                      ? '第二步：对应站点 <VirtualHost> 块配置'
+                      : '第二步：对应网站 server { ... } 块配置'}
+                  </span>
                   <button
-                    onClick={() => copyText('srv', tab === 'json_native' ? data.native_json_server : data.openresty_server)}
+                    onClick={() => copyText('srv', step2Code || '')}
                     className="inline-flex items-center gap-1 text-xs text-gblue hover:underline"
                   >
                     {copiedKey === 'srv' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
@@ -254,14 +285,22 @@ export const SnippetModal: React.FC<{
                   </button>
                 </div>
                 <pre className="bg-[#202124] text-[#E8EAED] rounded-xl p-4 text-xs font-mono overflow-x-auto leading-relaxed">
-                  {tab === 'json_native' ? data.native_json_server : data.openresty_server}
+                  {step2Code}
                 </pre>
               </div>
 
               <div className="text-xs text-gmuted flex items-center gap-2">
                 <Terminal className="w-4 h-4 text-gblue shrink-0" />
                 <span>
-                  粘贴完成后执行 <code className="bg-gsurface px-1.5 py-0.5 rounded border border-gdivider font-mono">nginx -t && nginx -s reload</code>，Trace 面板会自动无感识别新格式。
+                  {tab === 'apache_json' ? (
+                    <>
+                      粘贴后执行 <code className="bg-gsurface px-1.5 py-0.5 rounded border border-gdivider font-mono">apachectl -t &amp;&amp; apachectl graceful</code>，Trace 将自动识别 JSON 日志。
+                    </>
+                  ) : (
+                    <>
+                      粘贴后执行 <code className="bg-gsurface px-1.5 py-0.5 rounded border border-gdivider font-mono">nginx -t &amp;&amp; nginx -s reload</code>，Trace 将自动识别新格式。
+                    </>
+                  )}
                 </span>
               </div>
             </div>

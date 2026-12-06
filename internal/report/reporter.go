@@ -1,18 +1,15 @@
 package report
 
 import (
-	"bytes"
-	"crypto/tls"
 	"fmt"
 	"html"
 	"log"
 	"math"
-	"net"
-	"net/smtp"
 	"strings"
 	"time"
 
 	"trace-panel/internal/model"
+	"trace-panel/internal/notify"
 	"trace-panel/internal/storage"
 )
 
@@ -409,108 +406,5 @@ func (s *Service) SendReportEmail(reportID string) error {
 }
 
 func SendHTMLEmail(cfg model.SMTPConfig, subject, htmlBody string) error {
-	from := cfg.FromEmail
-	if from == "" {
-		from = cfg.Username
-	}
-	if cfg.Port <= 0 {
-		cfg.Port = 465
-	}
-	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
-
-	var msg bytes.Buffer
-	msg.WriteString(fmt.Sprintf("From: Trace Monitor <%s>\r\n", from))
-	msg.WriteString(fmt.Sprintf("To: %s\r\n", strings.Join(cfg.ToEmails, ", ")))
-	msg.WriteString(fmt.Sprintf("Subject: %s\r\n", subject))
-	msg.WriteString("MIME-Version: 1.0\r\n")
-	msg.WriteString("Content-Type: text/html; charset=\"UTF-8\"\r\n\r\n")
-	msg.WriteString(htmlBody)
-
-	var auth smtp.Auth
-	if cfg.Username != "" && cfg.Password != "" {
-		auth = smtp.PlainAuth("", cfg.Username, cfg.Password, cfg.Host)
-	}
-
-	tlsCfg := &tls.Config{ServerName: cfg.Host}
-
-	// Port 465 uses implicit SSL/TLS
-	if cfg.Port == 465 || (cfg.UseTLS && cfg.Port != 587 && cfg.Port != 25) {
-		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 12 * time.Second}, "tcp", addr, tlsCfg)
-		if err != nil {
-			return err
-		}
-		client, err := smtp.NewClient(conn, cfg.Host)
-		if err != nil {
-			_ = conn.Close()
-			return err
-		}
-		defer client.Close()
-		if auth != nil {
-			if err := client.Auth(auth); err != nil {
-				return err
-			}
-		}
-		if err := client.Mail(from); err != nil {
-			return err
-		}
-		for _, rcpt := range cfg.ToEmails {
-			rcpt = strings.TrimSpace(rcpt)
-			if rcpt != "" {
-				if err := client.Rcpt(rcpt); err != nil {
-					return err
-				}
-			}
-		}
-		wc, err := client.Data()
-		if err != nil {
-			return err
-		}
-		_, err = wc.Write(msg.Bytes())
-		_ = wc.Close()
-		_ = client.Quit()
-		return err
-	}
-
-	// Port 587 / 25 STARTTLS or plain
-	conn, err := net.DialTimeout("tcp", addr, 12*time.Second)
-	if err != nil {
-		return err
-	}
-	client, err := smtp.NewClient(conn, cfg.Host)
-	if err != nil {
-		_ = conn.Close()
-		return err
-	}
-	defer client.Close()
-	if cfg.UseTLS {
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err := client.StartTLS(tlsCfg); err != nil {
-				return err
-			}
-		}
-	}
-	if auth != nil {
-		if err := client.Auth(auth); err != nil {
-			return err
-		}
-	}
-	if err := client.Mail(from); err != nil {
-		return err
-	}
-	for _, rcpt := range cfg.ToEmails {
-		rcpt = strings.TrimSpace(rcpt)
-		if rcpt != "" {
-			if err := client.Rcpt(rcpt); err != nil {
-				return err
-			}
-		}
-	}
-	wc, err := client.Data()
-	if err != nil {
-		return err
-	}
-	_, err = wc.Write(msg.Bytes())
-	_ = wc.Close()
-	_ = client.Quit()
-	return err
+	return notify.SendRawHTMLEmail(cfg, cfg.ToEmails, subject, htmlBody)
 }

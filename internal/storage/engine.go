@@ -387,15 +387,48 @@ CREATE TABLE IF NOT EXISTS webshell_findings (
 	rule_name TEXT NOT NULL,
 	severity TEXT NOT NULL,
 	snippet TEXT NOT NULL,
+	sha256 TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'active',
+	quarantine_id TEXT NOT NULL DEFAULT '',
 	mod_time INTEGER NOT NULL,
 	size_bytes INTEGER NOT NULL,
 	detected_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ip_offense_history (
+	ip TEXT PRIMARY KEY,
+	strikes INTEGER NOT NULL DEFAULT 0,
+	last_ts INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS quarantine_files (
+	id TEXT PRIMARY KEY,
+	orig_path TEXT NOT NULL,
+	vault_path TEXT NOT NULL,
+	sha256 TEXT NOT NULL,
+	file_mode INTEGER NOT NULL DEFAULT 420,
+	size_bytes INTEGER NOT NULL DEFAULT 0,
+	rule_name TEXT NOT NULL,
+	severity TEXT NOT NULL,
+	snippet TEXT NOT NULL,
+	quarantined_at INTEGER NOT NULL,
+	status TEXT NOT NULL DEFAULT 'quarantined',
+	auto_action INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_quarantine_ts ON quarantine_files(quarantined_at DESC);
+
+CREATE TABLE IF NOT EXISTS webshell_whitelist (
+	id TEXT PRIMARY KEY,
+	match_type TEXT NOT NULL,
+	value TEXT NOT NULL UNIQUE,
+	remark TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
 );
 `
 	if _, err := e.statsDB.Exec(schema); err != nil {
 		return err
 	}
-	// Migrate existing tables safely on upgrade from v2.0.x / v2.1.x
+	// Migrate existing tables safely on upgrade from v2.0.x / v2.1.x / v2.3.x
 	for _, colDDL := range []string{
 		`ALTER TABLE security_events ADD COLUMN rule_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE security_events ADD COLUMN anomaly_score INTEGER NOT NULL DEFAULT 0`,
@@ -403,6 +436,9 @@ CREATE TABLE IF NOT EXISTS webshell_findings (
 		`ALTER TABLE security_events ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE daily_spider_stats ADD COLUMN verified_requests INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE daily_spider_stats ADD COLUMN fake_requests INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE webshell_findings ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE webshell_findings ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`,
+		`ALTER TABLE webshell_findings ADD COLUMN quarantine_id TEXT NOT NULL DEFAULT ''`,
 	} {
 		_, _ = e.statsDB.Exec(colDDL)
 	}
@@ -462,9 +498,13 @@ func DefaultSecurityPolicy() model.SecurityPolicy {
 		EmergencyPauseAllBans: false,
 		UnderAttackQPS:        150.0,
 		UnderAttackCPU:        85.0,
-		EnableCloudRules:      true,
-		EnableWebshellScan:    true,
-		WebshellDirs:          []string{"/www/wwwroot"},
+		EnableCloudRules:       true,
+		EnableWebshellScan:     true,
+		WebshellDirs:           []string{"/www/wwwroot"},
+		BanScoreThreshold:      10,
+		EnableTieredAutoBan:    true,
+		EnablePHPProtection:    true,
+		AutoQuarantineWebshell: true,
 	}
 }
 
@@ -578,6 +618,21 @@ func (e *Engine) loadOrInitSettings() error {
 				s.Security.EnableWebshellScan = true
 				s.Security.WebshellDirs = []string{"/www/wwwroot"}
 			}
+			if s.Security.BanScoreThreshold <= 0 {
+				s.Security.BanScoreThreshold = 10
+				s.Security.EnableTieredAutoBan = true
+				s.Security.EnablePHPProtection = true
+				s.Security.AutoQuarantineWebshell = true
+			}
+			if s.SMTP.AlertCooldownSec <= 0 {
+				s.SMTP.AlertCooldownSec = 600
+				s.SMTP.AlertMaxPerHour = 12
+				s.SMTP.AlertOnMalware = true
+				s.SMTP.AlertOnAutoBan = true
+				s.SMTP.AlertOnSSHBrute = true
+				s.SMTP.AlertOnUptimeTamper = true
+				s.SMTP.AlertOnSSLExpiry = true
+			}
 			s.Update.Repo = "TraceTL/Trace-SUR"
 			e.syncLegacyWhitelistIPs(s.WhitelistIPs)
 			e.cfgMu.Lock()
@@ -632,10 +687,17 @@ func (e *Engine) loadOrInitSettings() error {
 		WhitelistIPs:     []string{"127.0.0.1", "::1"},
 		TrustedCDN:       false,
 		SMTP: model.SMTPConfig{
-			Port:        465,
-			UseTLS:      true,
-			SendWeekly:  true,
-			SendMonthly: true,
+			Port:                465,
+			UseTLS:              true,
+			SendWeekly:          true,
+			SendMonthly:         true,
+			AlertCooldownSec:    600,
+			AlertMaxPerHour:     12,
+			AlertOnMalware:      true,
+			AlertOnAutoBan:      true,
+			AlertOnSSHBrute:     true,
+			AlertOnUptimeTamper: true,
+			AlertOnSSLExpiry:    true,
 		},
 		Security: DefaultSecurityPolicy(),
 		Webhook:  DefaultWebhookConfig(),

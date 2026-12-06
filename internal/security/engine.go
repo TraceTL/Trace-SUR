@@ -119,6 +119,8 @@ type ipBehaviorBucket struct {
 	wafWinID      int64
 	wafHighHits   int
 	cveProbeHits  int
+	riskWinID     int64
+	riskScore     int
 }
 
 type compiledCustomRule struct {
@@ -178,6 +180,9 @@ type Engine struct {
 	crsRestrictedDotPref []string
 	crsLFIFiles          []string
 	crsShellTokens       []string
+	crsPHPFuncs          []string
+	crsPHPVars           []string
+	cloudMalwareLiterals []string
 	cloudStatus          model.CloudRulesStatus
 
 	wartimeMu        sync.RWMutex
@@ -605,6 +610,80 @@ func matchOperator(val, op, pattern string, re *regexp.Regexp) bool {
 	}
 }
 
+var phpDeserialRe = regexp.MustCompile(`(?i)\bo:[0-9]{1,3}:"[a-z0-9_\\]{2,64}"`)
+
+// accumulateRiskAndMaybeBan tracks a 10-minute rolling threat score per IP and enforces 4-stage tiered auto-bans
+// (15m -> 2h -> 24h -> 7d, never permanent unless manually blocked by admin).
+func (e *Engine) accumulateRiskAndMaybeBan(ent *model.LogEntry, settings model.PanelSettings, addScore int, label string) (bool, int, string) {
+	sec := settings.Security
+	if addScore <= 0 {
+		return false, 0, ""
+	}
+	now := time.Now().Unix()
+	win10m := now / 600
+
+	e.rateMu.Lock()
+	b := e.buckets[ent.RemoteIP]
+	if b == nil {
+		b = &ipBehaviorBucket{tokens: 60, lastRefillMs: time.Now().UnixMilli(), riskWinID: win10m}
+		e.buckets[ent.RemoteIP] = b
+	}
+	if b.riskWinID != win10m {
+		b.riskWinID = win10m
+		b.riskScore = 0
+	}
+	b.riskScore += addScore
+	curRisk := b.riskScore
+
+	thr := sec.BanScoreThreshold
+	if thr <= 0 {
+		thr = 10
+	}
+	if underAttack, _ := e.IsUnderAttackMode(); underAttack && thr > 5 {
+		thr = maxIntVal(5, thr/2)
+	}
+	shouldBan := sec.AutoMitigate && !sec.EmergencyPauseAllBans && curRisk >= thr
+	if shouldBan {
+		b.riskScore = 0 // Reset rolling bucket after triggering block
+	}
+	e.rateMu.Unlock()
+
+	if !shouldBan {
+		return false, curRisk, ""
+	}
+
+	dur := sec.AutoBanDurationSec
+	if dur <= 0 {
+		dur = 900
+	}
+	strikeNote := ""
+	if sec.EnableTieredAutoBan {
+		strike, tieredDur := e.store.NextAutoBanStrike(ent.RemoteIP)
+		dur = tieredDur
+		strikeNote = fmt.Sprintf(" (第%d次阶梯封禁 %s)", strike, formatDurationLabel(dur))
+	}
+	reason := fmt.Sprintf("威胁评分达标自动封禁: %s (10分钟累计 %d/%d 分)%s", label, curRisk, thr, strikeNote)
+	if _, err := e.fw.BlockIP(ent.RemoteIP, reason, ent.SiteID, "", dur); err != nil {
+		return false, curRisk, ""
+	}
+
+	mailBody := fmt.Sprintf("- **受攻站点**: %s\n- **封禁 IP**: `%s` (%s %s)\n- **触发原因**: %s\n- **目标路径**: `%s %s`\n- **阶梯时长**: %s（到期自动解封）",
+		ent.Host, ent.RemoteIP, ent.Country, ent.Province, reason, ent.Method, truncateStr(ent.URI, 140), formatDurationLabel(dur))
+	e.webhook.NotifySecurityEmail(settings.SMTP, "auto_ban", "email_ban_"+ent.RemoteIP, "攻击 IP 达到评分阈值已自动封禁", mailBody)
+	return true, curRisk, strikeNote
+}
+
+func formatDurationLabel(sec int64) string {
+	switch {
+	case sec >= 86400:
+		return fmt.Sprintf("%d 天", sec/86400)
+	case sec >= 3600:
+		return fmt.Sprintf("%d 小时", sec/3600)
+	default:
+		return fmt.Sprintf("%d 分钟", maxIntVal(1, int(sec/60)))
+	}
+}
+
 func (e *Engine) inspectCrowdSecCC(ent *model.LogEntry, settings model.PanelSettings) {
 	sec := settings.Security
 	burst, refillQPS := resolveCCParams(sec)
@@ -679,21 +758,14 @@ func (e *Engine) inspectCrowdSecCC(ent *model.LogEntry, settings model.PanelSett
 			b.alertedWinID = winID
 			e.rateMu.Unlock()
 
-			autoBanned := false
-			if sec.AutoMitigate && !sec.EmergencyPauseAllBans {
-				if _, err := e.fw.BlockIP(
-					ent.RemoteIP,
-					fmt.Sprintf("CrowdSec自动防御: CC洪泛 (%ds内 %d 动态请求)", winSec, winReqs),
-					ent.SiteID,
-					"",
-					sec.AutoBanDurationSec,
-				); err == nil {
-					autoBanned = true
-				}
+			banThr := sec.BanScoreThreshold
+			if banThr <= 0 {
+				banThr = 10
 			}
+			autoBanned, _, strikeNote := e.accumulateRiskAndMaybeBan(ent, settings, maxIntVal(10, banThr), fmt.Sprintf("CC 洪泛 (%ds内 %d 请求)", winSec, winReqs))
 			qps := float64(winReqs) / float64(winSec)
-			reason := fmt.Sprintf("令牌桶耗尽(容量%d) · %ds内 %d 次动态请求(%.1f QPS) · 单接口集中度 %.0f%% · 异常状态率 %.0f%%",
-				burst, winSec, winReqs, qps, sameRatio*100, errRatio*100)
+			reason := fmt.Sprintf("令牌桶耗尽(容量%d) · %ds内 %d 次动态请求(%.1f QPS) · 单接口集中度 %.0f%% · 异常状态率 %.0f%%%s",
+				burst, winSec, winReqs, qps, sameRatio*100, errRatio*100, strikeNote)
 
 			_ = e.store.RecordSecurityEvent(model.SecurityEvent{
 				Timestamp:      ent.Timestamp,
@@ -861,6 +933,8 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 	rDotPref := e.crsRestrictedDotPref
 	lfiList := e.crsLFIFiles
 	shellList := e.crsShellTokens
+	phpFuncs := e.crsPHPFuncs
+	phpVars := e.crsPHPVars
 	e.cloudMu.RUnlock()
 	for _, cr := range cRules {
 		hitPattern := ""
@@ -1036,6 +1110,77 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 		}
 	}
 
+	// Stage 3.F: HTTP-Layer PHP Injection & Malicious PHP Upload Protection (OWASP CRS 933xxx)
+	if sec.EnablePHPProtection {
+		phpHay := normURI + " " + normBody
+		// 1. PHP stream wrappers & ini/CGI injection (note: NormalizeAttackInput collapses "//" to "/")
+		phpWrappers := []string{
+			"php:/filter", "php:/input", "phar:/", "expect:/", "data:/text/",
+			"allow_url_include", "auto_prepend_file", "auto_append_file",
+		}
+		for _, w := range phpWrappers {
+			if strings.Contains(phpHay, w) {
+				totalScore += 8
+				breakdowns = append(breakdowns, fmt.Sprintf("CRS-933100(PHP伪协议/配置注入:%s +8分)", w))
+				topCat = "php_injection"
+				topSev = "critical"
+				topLabel = "PHP 注入与伪协议利用"
+				topRuleID = "CRS-933100"
+				topSnippet = fmt.Sprintf("[%s] %s", w, truncateStr(phpHay, 150))
+				break
+			}
+		}
+		// 2. Malicious PHP executable / .user.ini upload attempts
+		if (ent.Method == "POST" || ent.Method == "PUT") && (strings.HasSuffix(pLow, ".phtml") ||
+			strings.HasSuffix(pLow, ".phar") || strings.HasSuffix(pLow, ".php5") ||
+			strings.HasSuffix(pLow, ".php7") || strings.HasSuffix(pLow, "/.user.ini")) {
+			totalScore += 8
+			breakdowns = append(breakdowns, fmt.Sprintf("CRS-933110(高危PHP脚本上传/配置篡改:%s +8分)", pLow))
+			topCat = "php_injection"
+			topSev = "critical"
+			topLabel = "高危 PHP 脚本上传探测"
+			topRuleID = "CRS-933110"
+			topSnippet = fmt.Sprintf("[%s %s]", ent.Method, truncateStr(ent.URI, 150))
+		}
+		// 3. PHP Object Deserialization payload in query/body
+		if (normQuery != "" || normBody != "") && phpDeserialRe.MatchString(normQuery+" "+normBody) {
+			totalScore += 7
+			breakdowns = append(breakdowns, "CRS-933170(PHP对象反序列化载荷 +7分)")
+			if topCat == "" || topCat == "scanner" {
+				topCat = "php_injection"
+				topSev = "high"
+				topLabel = "PHP 反序列化攻击载荷"
+				topRuleID = "CRS-933170"
+				topSnippet = truncateStr(normQuery+" "+normBody, 150)
+			}
+		}
+		// 4. Synced OWASP CRS PHP dangerous function + superglobal variable injection in query/body
+		if normQuery != "" || normBody != "" {
+			qb := normQuery + " " + normBody
+			hasPHPVar := false
+			for _, pv := range phpVars {
+				if strings.Contains(qb, pv) {
+					hasPHPVar = true
+					break
+				}
+			}
+			if hasPHPVar {
+				for _, pf := range phpFuncs {
+					if strings.Contains(qb, pf) {
+						totalScore += 7
+						breakdowns = append(breakdowns, fmt.Sprintf("CRS-933150(PHP高危函数注入:%s +7分)", pf))
+						topCat = "php_injection"
+						topSev = "critical"
+						topLabel = "PHP 代码执行函数注入"
+						topRuleID = "CRS-933150"
+						topSnippet = fmt.Sprintf("[%s] %s", pf, truncateStr(qb, 150))
+						break
+					}
+				}
+			}
+		}
+	}
+
 	if totalScore < threshold || topCat == "" {
 		return
 	}
@@ -1044,42 +1189,8 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 		topSev = "critical"
 	}
 
-	now := time.Now().Unix()
-	wafWinID := now / 300
-	var wafHits int
-	e.rateMu.Lock()
-	b := e.buckets[ent.RemoteIP]
-	if b == nil {
-		b = &ipBehaviorBucket{tokens: 60, lastRefillMs: time.Now().UnixMilli()}
-		e.buckets[ent.RemoteIP] = b
-	}
-	if b.wafWinID != wafWinID {
-		b.wafWinID = wafWinID
-		b.wafHighHits = 0
-		b.cveProbeHits = 0
-	}
-	b.wafHighHits++
-	wafHits = b.wafHighHits
-	e.rateMu.Unlock()
-
-	autoBanned := false
-	wafBanHits := sec.WAFAutoBanHits
-	if underAttack, _ := e.IsUnderAttackMode(); underAttack && wafBanHits > 1 {
-		wafBanHits = 1 // Tighten to instant 1-hit ban during Wartime mode
-	}
-	if sec.AutoMitigate && !sec.EmergencyPauseAllBans && wafBanHits > 0 && wafHits >= wafBanHits && (topSev == "critical" || topSev == "high") {
-		if _, err := e.fw.BlockIP(
-			ent.RemoteIP,
-			fmt.Sprintf("OWASP自动防御: %s 累计触发 %d 次 (评分 %d)", topLabel, wafHits, totalScore),
-			ent.SiteID,
-			"",
-			sec.AutoBanDurationSec,
-		); err == nil {
-			autoBanned = true
-		}
-	}
-
-	scoreSummary := fmt.Sprintf("总异常分 %d (阈值 %d): %s", totalScore, threshold, strings.Join(breakdowns, " + "))
+	autoBanned, rollingRisk, strikeNote := e.accumulateRiskAndMaybeBan(ent, settings, totalScore, topLabel)
+	scoreSummary := fmt.Sprintf("本次 %d 分 (10分钟累计 %d 分): %s%s", totalScore, rollingRisk, strings.Join(breakdowns, " + "), strikeNote)
 
 	_ = e.store.RecordSecurityEvent(model.SecurityEvent{
 		Timestamp:      ent.Timestamp,
@@ -1279,12 +1390,11 @@ func (e *Engine) evaluateGeoAccessControl(ent *model.LogEntry, settings model.Pa
 		return false
 	}
 
-	banned := false
-	if sec.AutoMitigate && !sec.EmergencyPauseAllBans {
-		if _, err := e.fw.BlockIP(ent.RemoteIP, reasonDetail, ent.SiteID, "", sec.AutoBanDurationSec); err == nil {
-			banned = true
-		}
+	banThr := sec.BanScoreThreshold
+	if banThr <= 0 {
+		banThr = 10
 	}
+	banned, _, _ := e.accumulateRiskAndMaybeBan(ent, settings, banThr, reasonDetail)
 
 	_ = e.store.RecordSecurityEvent(model.SecurityEvent{
 		Timestamp:      ent.Timestamp,
@@ -1316,16 +1426,8 @@ func (e *Engine) evaluateGeoAccessControl(ent *model.LogEntry, settings model.Pa
 func (e *Engine) handleSpoofedSpider(ent *model.LogEntry, settings model.PanelSettings) {
 	sec := settings.Security
 	banned := false
-	if sec.AutoBlockFakeSpider && sec.AutoMitigate && !sec.EmergencyPauseAllBans {
-		if _, err := e.fw.BlockIP(
-			ent.RemoteIP,
-			fmt.Sprintf("伪装搜索引擎假蜘蛛拦截: 冒充 %s", ent.SpiderLabel),
-			ent.SiteID,
-			"",
-			sec.AutoBanDurationSec,
-		); err == nil {
-			banned = true
-		}
+	if sec.AutoBlockFakeSpider {
+		banned, _, _ = e.accumulateRiskAndMaybeBan(ent, settings, 5, "冒充搜索引擎假蜘蛛: "+ent.SpiderLabel)
 	}
 	if sec.AutoBlockFakeSpider {
 		_ = e.store.RecordSecurityEvent(model.SecurityEvent{

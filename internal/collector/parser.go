@@ -27,7 +27,8 @@ type enhancedJSONLine struct {
 	Proto   string  `json:"proto"`
 	Status  int     `json:"status"`
 	Bytes   int64   `json:"bytes"`
-	RT      float64 `json:"rt"` // seconds in Nginx $request_time
+	RT      float64 `json:"rt"`    // seconds in Nginx $request_time
+	RTMs    float64 `json:"rt_ms"` // milliseconds in Apache %{ms}T
 	Referer string  `json:"referer"`
 	UA      string  `json:"ua"`
 	Body    string  `json:"body"`
@@ -168,6 +169,10 @@ func (p *Parser) parseJSONLine(line, defaultHost string, trustCDN bool, customCD
 		uri = "/"
 	}
 	realIP := enricher.ExtractRealIP(raw.IP, raw.XFF, raw.CFIP, raw.RealIP, trustCDN, customCDNs...)
+	rtMs := raw.RT * 1000.0
+	if raw.RTMs > 0 {
+		rtMs = raw.RTMs
+	}
 	return &model.LogEntry{
 		Timestamp:     tsSec,
 		TimestampMs:   tsMs,
@@ -181,7 +186,7 @@ func (p *Parser) parseJSONLine(line, defaultHost string, trustCDN bool, customCD
 		Protocol:      raw.Proto,
 		Status:        raw.Status,
 		BytesSent:     raw.Bytes,
-		RequestTimeMs: raw.RT * 1000.0,
+		RequestTimeMs: rtMs,
 		Referer:       cleanDash(raw.Referer),
 		UserAgent:     cleanDash(raw.UA),
 		PostBody:      cleanDash(raw.Body),
@@ -276,6 +281,13 @@ func (p *Parser) parseCombinedLine(line, defaultHost string, trustCDN bool, cust
 
 	var rtMs float64
 	for _, tok := range trailingTokens {
+		if !strings.Contains(tok, ".") {
+			// Apache %D outputs integer microseconds (e.g. 42150 -> 42.15 ms)
+			if us, err := strconv.ParseInt(tok, 10, 64); err == nil && us >= 200 && us < 3600000000 {
+				rtMs = float64(us) / 1000.0
+				break
+			}
+		}
 		if f, err := strconv.ParseFloat(tok, 64); err == nil && f >= 0 && f < 3600 {
 			rtMs = f * 1000.0
 			break
@@ -301,8 +313,7 @@ func (p *Parser) parseCombinedLine(line, defaultHost string, trustCDN bool, cust
 	}
 }
 
-// ParseErrorLogLine parses Nginx error.log format:
-// 2026/12/05 20:11:02 [error] 1234#0: *5678 connect() failed (111: Connection refused) while connecting to upstream, client: 1.2.3.4, server: a.com, request: "GET /api HTTP/1.1", upstream: "http://127.0.0.1:8080/api"
+// ParseErrorLogLine parses both Nginx error.log and Apache 2.4 error_log formats.
 func ParseErrorLogLine(line string) *model.ErrorLogLine {
 	line = strings.TrimSpace(line)
 	if line == "" {
@@ -312,6 +323,51 @@ func ParseErrorLogLine(line string) *model.ErrorLogLine {
 		Raw:   line,
 		Level: "info",
 	}
+
+	// Apache 2.4 format: [Sun Dec 07 01:20:15.123456 2026] [php:error] [pid 1234] [client 1.2.3.4:5678] AH01071: ...
+	if strings.HasPrefix(line, "[") {
+		rest := line
+		var brackets []string
+		for len(brackets) < 5 && strings.HasPrefix(rest, "[") {
+			end := strings.IndexByte(rest, ']')
+			if end <= 1 {
+				break
+			}
+			brackets = append(brackets, rest[1:end])
+			rest = strings.TrimSpace(rest[end+1:])
+		}
+		if len(brackets) >= 2 {
+			res.Timestamp = brackets[0]
+			for _, bk := range brackets[1:] {
+				bkLow := strings.ToLower(bk)
+				if strings.HasPrefix(bkLow, "client ") {
+					c := strings.TrimSpace(bk[7:])
+					if host, _, err := net.SplitHostPort(c); err == nil {
+						res.ClientIP = host
+					} else {
+						res.ClientIP = c
+					}
+				} else if !strings.HasPrefix(bkLow, "pid ") && !strings.HasPrefix(bkLow, "tid ") {
+					// e.g. "php:error", "core:warn", "ssl:error", "error"
+					lvl := bkLow
+					if colon := strings.LastIndexByte(lvl, ':'); colon >= 0 {
+						lvl = lvl[colon+1:]
+					}
+					switch lvl {
+					case "emerg", "alert", "crit", "error", "warn", "notice", "info", "debug":
+						res.Level = lvl
+					}
+				}
+			}
+			res.Message = rest
+			if res.Message == "" {
+				res.Message = line
+			}
+			return res
+		}
+	}
+
+	// Nginx format: 2026/12/05 20:11:02 [error] 1234#0: *5678 ...
 	if len(line) >= 19 && line[4] == '/' && line[7] == '/' {
 		res.Timestamp = line[:19]
 	}

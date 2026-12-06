@@ -13,7 +13,9 @@ type NginxEnvInfo struct {
 	Version        string `json:"version"`
 	HasLuaModule   bool   `json:"has_lua_module"`
 	HasJSONEscape  bool   `json:"has_json_escape"`
-	RecommendedTab string `json:"recommended_tab"` // "json_native" | "openresty_lua"
+	ApacheDetected bool   `json:"apache_detected"`
+	ApacheVersion  string `json:"apache_version"`
+	RecommendedTab string `json:"recommended_tab"` // "json_native" | "openresty_lua" | "apache_json"
 }
 
 type GeneratedSnippets struct {
@@ -22,9 +24,11 @@ type GeneratedSnippets struct {
 	NativeJSONServer string       `json:"native_json_server"`
 	OpenRestyHttp    string       `json:"openresty_http"`
 	OpenRestyServer  string       `json:"openresty_server"`
+	ApacheJSONGlobal string       `json:"apache_json_global"`
+	ApacheJSONVhost  string       `json:"apache_json_vhost"`
 }
 
-// DetectNginxEnv inspects local nginx/openresty binary in read-only mode (`nginx -V`).
+// DetectNginxEnv inspects local Nginx/OpenResty and Apache binaries in read-only mode.
 func DetectNginxEnv() NginxEnvInfo {
 	info := NginxEnvInfo{
 		HasJSONEscape:  true,
@@ -34,14 +38,13 @@ func DetectNginxEnv() NginxEnvInfo {
 		return info
 	}
 
-	candidates := []string{
-		"nginx",
+	for _, bin := range []string{
 		"/www/server/nginx/sbin/nginx",
+		"nginx",
 		"/usr/sbin/nginx",
 		"/usr/local/nginx/sbin/nginx",
 		"/usr/local/openresty/nginx/sbin/nginx",
-	}
-	for _, bin := range candidates {
+	} {
 		path, err := exec.LookPath(bin)
 		if err != nil {
 			continue
@@ -64,10 +67,39 @@ func DetectNginxEnv() NginxEnvInfo {
 			break
 		}
 	}
+
+	for _, bin := range []string{
+		"/www/server/apache/bin/httpd",
+		"/www/server/apache/bin/apachectl",
+		"apache2",
+		"httpd",
+		"/usr/sbin/apache2",
+		"/usr/sbin/httpd",
+	} {
+		path, err := exec.LookPath(bin)
+		if err != nil {
+			continue
+		}
+		out, _ := exec.Command(path, "-v").CombinedOutput()
+		text := string(out)
+		if strings.Contains(strings.ToLower(text), "apache") {
+			info.ApacheDetected = true
+			for _, line := range strings.Split(text, "\n") {
+				if strings.Contains(line, "Server version:") {
+					info.ApacheVersion = strings.TrimSpace(strings.TrimPrefix(line, "Server version:"))
+					break
+				}
+			}
+			if !info.Detected {
+				info.RecommendedTab = "apache_json"
+			}
+			break
+		}
+	}
 	return info
 }
 
-// GenerateSnippets builds ready-to-copy zero-intrusion Nginx config snippets for enhanced logging.
+// GenerateSnippets builds ready-to-copy zero-intrusion Nginx and Apache enhanced log config snippets.
 func GenerateSnippets(accessLogPath string, postMode string, maxBodyBytes int) GeneratedSnippets {
 	if accessLogPath == "" {
 		accessLogPath = "/www/wwwlogs/example.com.log"
@@ -82,8 +114,8 @@ func GenerateSnippets(accessLogPath string, postMode string, maxBodyBytes int) G
 
 	env := DetectNginxEnv()
 
-	nativeHttp := `# [Trace 监控报表 - 原生 Nginx 增强日志格式]
-# 请粘贴至 nginx.conf 的 http { ... } 块内（只需配置一次，所有站点共用）
+	nativeHttp := `# [Trace - 原生 Nginx 增强日志格式]
+# 粘贴至 nginx.conf 的 http { ... } 块内（只需配置一次）
 log_format trace_enhanced_json escape=json
     '{'
         '"ts":$msec,'
@@ -104,10 +136,10 @@ log_format trace_enhanced_json escape=json
         '"body":"$request_body"'
     '}';`
 
-	nativeServer := fmt.Sprintf(`# 粘贴至对应网站配置 server { ... } 块中替换原 access_log 行：
+	nativeServer := fmt.Sprintf(`# 粘贴至对应网站 server { ... } 块中替换原 access_log 行：
 access_log %s trace_enhanced_json;
 
-# (可选) 如需让原生 Nginx 对反向代理站点捕获 POST 请求体，可在对应 location 中开启：
+# (可选) 反向代理站点如需捕获 POST 原文，可在 location 中开启：
 # client_body_in_single_buffer on;
 # client_body_buffer_size %dk;`, accessLogPath, maxKB)
 
@@ -118,8 +150,8 @@ access_log %s trace_enhanced_json;
 		luaCond = `false`
 	}
 
-	openrestyHttp := `# [Trace 监控报表 - OpenResty / 宝塔 Nginx Lua 深度增强格式]
-# 1. 请粘贴至 nginx.conf 的 http { ... } 块内：
+	openrestyHttp := `# [Trace - OpenResty / Nginx Lua 增强日志格式]
+# 1. 粘贴至 nginx.conf 的 http { ... } 块内：
 log_format trace_lua_json escape=json
     '{'
         '"ts":$msec,'
@@ -140,7 +172,7 @@ log_format trace_lua_json escape=json
         '"body":"$trace_post_body"'
     '}';`
 
-	openrestyServer := fmt.Sprintf(`# 2. 粘贴至对应网站 server { ... } 块内（支持智能截断与按条件记录 POST 原文，防大文件撑爆内存）：
+	openrestyServer := fmt.Sprintf(`# 2. 粘贴至对应网站 server { ... } 块内：
 set $trace_post_body "";
 lua_need_request_body on;
 client_body_buffer_size %dk;
@@ -160,11 +192,26 @@ log_by_lua_block {
 
 access_log %s trace_lua_json;`, maxKB, luaCond, maxBodyBytes, maxBodyBytes, accessLogPath)
 
+	apacheGlobal := `# [Trace - Apache 2.4 原生 JSON 增强日志格式]
+# 粘贴至 httpd.conf / apache2.conf 全局配置区（只需添加一次）
+LogFormat "{\"ts\":%{sec}t,\"ip\":\"%a\",\"port\":%{remote}p,\"xff\":\"%{X-Forwarded-For}i\",\"cf_ip\":\"%{CF-Connecting-IP}i\",\"real_ip\":\"%{X-Real-IP}i\",\"host\":\"%v\",\"method\":\"%m\",\"uri\":\"%U%q\",\"proto\":\"%H\",\"status\":%>s,\"bytes\":%B,\"rt_ms\":%{ms}T,\"referer\":\"%{Referer}i\",\"ua\":\"%{User-Agent}i\"}" trace_apache_json`
+
+	apacheLog := accessLogPath
+	if strings.HasSuffix(apacheLog, ".log") && !strings.Contains(apacheLog, "access") {
+		apacheLog = strings.TrimSuffix(apacheLog, ".log") + "-access_log"
+	}
+	apacheVhost := fmt.Sprintf(`# 粘贴至对应网站 <VirtualHost> 块中替换原 CustomLog 行：
+CustomLog "%s" trace_apache_json
+
+# 说明：Apache 原生 LogFormat 完整记录毫秒耗时、客户端端口与所有转发头，不支持在访问日志直接输出 POST 正文。`, apacheLog)
+
 	return GeneratedSnippets{
 		Env:              env,
 		NativeJSONHttp:   nativeHttp,
 		NativeJSONServer: nativeServer,
 		OpenRestyHttp:    openrestyHttp,
 		OpenRestyServer:  openrestyServer,
+		ApacheJSONGlobal: apacheGlobal,
+		ApacheJSONVhost:  apacheVhost,
 	}
 }

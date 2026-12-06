@@ -52,6 +52,9 @@ type upstreamCacheSnapshot struct {
 	RestrictedDotPrefixes []string                `json:"restricted_dot_prefixes"`
 	LFIFiles              []string                `json:"lfi_files"`
 	ShellTokens           []string                `json:"shell_tokens"`
+	PHPFuncs              []string                `json:"php_funcs"`
+	PHPVars               []string                `json:"php_vars"`
+	MalwareLiterals       []string                `json:"malware_literals"`
 	UpdatedAt             int64                   `json:"updated_at"`
 	Source                string                  `json:"source"`
 }
@@ -85,6 +88,33 @@ var owaspUnixShellFeedMirrors = []string{
 	"https://fastly.jsdelivr.net/gh/coreruleset/coreruleset@main/rules/unix-shell.data",
 	"https://testingcf.jsdelivr.net/gh/coreruleset/coreruleset@v4.12.0/rules/unix-shell.data",
 }
+
+var owaspPHPFuncMirrors = []string{
+	"https://testingcf.jsdelivr.net/gh/coreruleset/coreruleset@main/rules/php-function-names-933150.data",
+	"https://fastly.jsdelivr.net/gh/coreruleset/coreruleset@main/rules/php-function-names-933150.data",
+}
+
+var owaspPHPVarMirrors = []string{
+	"https://testingcf.jsdelivr.net/gh/coreruleset/coreruleset@main/rules/php-variables.data",
+	"https://fastly.jsdelivr.net/gh/coreruleset/coreruleset@main/rules/php-variables.data",
+}
+
+var malwareFeedMirrors = [][]string{
+	{
+		"https://testingcf.jsdelivr.net/gh/Neo23x0/signature-base@master/yara/gen_webshells.yar",
+		"https://fastly.jsdelivr.net/gh/Neo23x0/signature-base@master/yara/gen_webshells.yar",
+	},
+	{
+		"https://testingcf.jsdelivr.net/gh/Yara-Rules/rules@master/webshells/WShell_THOR_Webshells.yar",
+		"https://fastly.jsdelivr.net/gh/Yara-Rules/rules@master/webshells/WShell_THOR_Webshells.yar",
+	},
+	{
+		"https://testingcf.jsdelivr.net/gh/scr34m/php-malware-scanner@master/definitions/patterns_raw.txt",
+		"https://fastly.jsdelivr.net/gh/scr34m/php-malware-scanner@master/definitions/patterns_raw.txt",
+	},
+}
+
+var yaraLiteralRe = regexp.MustCompile(`\$[a-zA-Z0-9_]+\s*=\s*"([^"\r\n]{14,120})"`)
 
 var (
 	nucleiPathRe   = regexp.MustCompile(`(?:^|[\s"'` + "`" + `(])(/[a-zA-Z0-9_\-\.]+/[a-zA-Z0-9_\-\./]{4,96})`)
@@ -200,8 +230,17 @@ func (e *Engine) applyUpstreamSnapshot(snap *upstreamCacheSnapshot) {
 	if len(snap.ShellTokens) > 0 {
 		e.crsShellTokens = snap.ShellTokens
 	}
+	if len(snap.PHPFuncs) > 0 {
+		e.crsPHPFuncs = snap.PHPFuncs
+	}
+	if len(snap.PHPVars) > 0 {
+		e.crsPHPVars = snap.PHPVars
+	}
+	if len(snap.MalwareLiterals) > 0 {
+		e.cloudMalwareLiterals = snap.MalwareLiterals
+	}
 	if snap.LatestCVE != "" {
-		e.cloudStatus.Version = fmt.Sprintf("Nuclei %s + OWASP CRS v4", snap.LatestCVE)
+		e.cloudStatus.Version = fmt.Sprintf("Nuclei %s + OWASP CRS", snap.LatestCVE)
 	}
 	if snap.Source != "" {
 		e.cloudStatus.Source = snap.Source
@@ -228,7 +267,9 @@ func (e *Engine) recomputeCloudStatusLocked() {
 	e.cloudStatus.NucleiWebRules = len(e.nucleiExact) + len(e.nucleiQuery)
 	e.cloudStatus.RuleCount = len(e.cloudRules) + e.cloudStatus.NucleiWebRules
 	e.cloudStatus.ScannerCount = len(e.cloudScanners)
-	e.cloudStatus.CRSDictCount = len(e.crsRestrictedExact) + len(e.crsRestrictedDotPref) + len(e.crsLFIFiles) + len(e.crsShellTokens)
+	e.cloudStatus.PHPRules = len(e.crsPHPFuncs) + len(e.crsPHPVars)
+	e.cloudStatus.MalwareSigs = len(e.cloudMalwareLiterals) + len(webshellSignatures)
+	e.cloudStatus.CRSDictCount = len(e.crsRestrictedExact) + len(e.crsRestrictedDotPref) + len(e.crsLFIFiles) + len(e.crsShellTokens) + e.cloudStatus.PHPRules
 }
 
 // IngestNucleiJSONL parses a ProjectDiscovery nuclei-templates cves.json stream into memory (exported for testing & sync).
@@ -602,13 +643,43 @@ func (e *Engine) SyncCloudRulesNow() (model.CloudRulesStatus, error) {
 			syncedCRS = true
 		}
 	}
+	if b, _, err := fetchFirstOK(client, owaspPHPFuncMirrors, 2<<20); err == nil {
+		snap.PHPFuncs = parseOWASPPHPFuncs(string(b))
+		if len(snap.PHPFuncs) > 0 {
+			syncedCRS = true
+		}
+	}
+	if b, _, err := fetchFirstOK(client, owaspPHPVarMirrors, 2<<20); err == nil {
+		snap.PHPVars = parseOWASPPHPVars(string(b))
+		if len(snap.PHPVars) > 0 {
+			syncedCRS = true
+		}
+	}
+
+	// 3. Sync Open-Source PHP & WebShell Malware Signatures (Neo23x0/signature-base, Yara-Rules, php-malware-scanner)
+	var malLits []string
+	seenMal := make(map[string]bool)
+	for _, group := range malwareFeedMirrors {
+		if b, _, err := fetchFirstOK(client, group, 2<<20); err == nil {
+			for _, lit := range parseMalwareLiterals(string(b)) {
+				if !seenMal[lit] {
+					seenMal[lit] = true
+					malLits = append(malLits, lit)
+				}
+			}
+		}
+	}
+	if len(malLits) > 0 {
+		snap.MalwareLiterals = malLits
+		syncedCRS = true
+	}
 
 	if syncedNuclei && syncedCRS {
-		snap.Source = fmt.Sprintf("ProjectDiscovery Nuclei (13.5k★) + OWASP CRS (3.4k★) [%s]", nucleiHost)
+		snap.Source = fmt.Sprintf("Nuclei + OWASP CRS + 开源木马特征库 (%s)", nucleiHost)
 	} else if syncedNuclei {
-		snap.Source = fmt.Sprintf("ProjectDiscovery Nuclei (13.5k★) [%s] + 内置基线", nucleiHost)
+		snap.Source = fmt.Sprintf("Nuclei (%s) + 内置基线", nucleiHost)
 	} else if syncedCRS {
-		snap.Source = "OWASP CRS v4 官方字典 (3.4k★) + 内置 CVE 基线"
+		snap.Source = "OWASP CRS + 开源木马特征库"
 	}
 
 	if syncedNuclei || syncedCRS {
@@ -627,6 +698,9 @@ func (e *Engine) SyncCloudRulesNow() (model.CloudRulesStatus, error) {
 			RestrictedDotPrefixes: e.crsRestrictedDotPref,
 			LFIFiles:              e.crsLFIFiles,
 			ShellTokens:           e.crsShellTokens,
+			PHPFuncs:              e.crsPHPFuncs,
+			PHPVars:               e.crsPHPVars,
+			MalwareLiterals:       e.cloudMalwareLiterals,
 			UpdatedAt:             snap.UpdatedAt,
 			Source:                e.cloudStatus.Source,
 		}
@@ -695,4 +769,93 @@ func splitNonEmptyPathSegs(p string) []string {
 		}
 	}
 	return segs
+}
+
+// High-risk PHP execution/reflection functions extracted from OWASP CRS 933150 for HTTP injection defense.
+var dangerousPHPFuncAllow = map[string]bool{
+	"eval": true, "assert": true, "system": true, "passthru": true, "shell_exec": true,
+	"proc_open": true, "popen": true, "pcntl_exec": true, "create_function": true,
+	"call_user_func": true, "call_user_func_array": true, "preg_replace": true,
+	"base64_decode": true, "gzinflate": true, "gzuncompress": true, "str_rot13": true,
+	"file_put_contents": true, "move_uploaded_file": true, "include": true, "require": true,
+	"unserialize": true, "putenv": true, "ini_set": true, "dl": true, "exec": true,
+}
+
+func parseOWASPPHPFuncs(text string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.ToLower(strings.TrimSpace(line))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if dangerousPHPFuncAllow[line] && !seen[line] {
+			seen[line] = true
+			out = append(out, line+"(")
+		}
+	}
+	return out
+}
+
+func parseOWASPPHPVars(text string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.ToLower(strings.TrimSpace(line))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "$_") || line == "$globals" {
+			if !seen[line] {
+				seen[line] = true
+				out = append(out, line)
+			}
+		}
+	}
+	return out
+}
+
+// parseMalwareLiterals extracts high-specificity WebShell / PHP backdoor signatures from YARA & php-malware-scanner feeds.
+func parseMalwareLiterals(text string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	shellHints := []string{
+		"filesman", "c99shell", "r57shell", "b374k", "weevely", "indoxploit", "phpspy",
+		"wso ", "wscript.shell", "alfa_data", "mini_shell", "shell_exec($_", "eval($_",
+		"assert($_", "passthru($_", "system($_", "base64_decode($_", "php://input",
+		"cmd.exe /c", "antword", "godzilla", "behinder", "chopper", "kacak",
+	}
+
+	addIfSafe := func(raw string) {
+		low := strings.ToLower(strings.TrimSpace(raw))
+		if len(low) < 12 || len(low) > 120 || seen[low] {
+			return
+		}
+		for _, h := range shellHints {
+			if strings.Contains(low, h) {
+				seen[low] = true
+				out = append(out, low)
+				return
+			}
+		}
+	}
+
+	// Extract YARA string literals ($s = "...")
+	for _, m := range yaraLiteralRe.FindAllStringSubmatch(text, 2000) {
+		if len(m) >= 2 {
+			addIfSafe(m[1])
+		}
+	}
+	// Also parse raw line-by-line definitions (php-malware-scanner patterns_raw.txt)
+	for _, ln := range strings.Split(text, "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" || strings.HasPrefix(ln, "#") || strings.HasPrefix(ln, "//") || strings.HasPrefix(ln, "rule ") {
+			continue
+		}
+		addIfSafe(ln)
+	}
+	if len(out) > 400 {
+		out = out[:400]
+	}
+	return out
 }

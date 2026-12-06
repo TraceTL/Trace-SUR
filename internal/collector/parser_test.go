@@ -1,6 +1,8 @@
 package collector
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"trace-panel/internal/enricher"
@@ -59,5 +61,68 @@ func TestDualModeParserAndEnricher(t *testing.T) {
 	ruleWithExcl.ExcludeIPs = []string{"113.68.0.0/16"}
 	if _, keep := p.ParseAccessLine("local", "site_1", "example.com", json200, ruleWithExcl, true); keep {
 		t.Fatalf("expected CIDR excluded IP to be skipped")
+	}
+
+	// 5. Test Apache Combined log with %D microsecond latency (2500us -> 2.5ms)
+	apacheCombined := `113.68.22.19 - - [07/Dec/2026:01:20:00 +0800] "GET /shop/index.php HTTP/1.1" 200 4096 "https://example.com/" "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0" 2500`
+	entApache, ok := p.ParseAccessLine("local", "site_apache", "apache.example.com", apacheCombined, rule, true)
+	if !ok || entApache == nil {
+		t.Fatalf("expected Apache combined line with %%D latency to parse")
+	}
+	if entApache.RequestTimeMs < 2.4 || entApache.RequestTimeMs > 2.6 {
+		t.Fatalf("expected Apache %%D 2500us to parse as ~2.5ms, got %.2f", entApache.RequestTimeMs)
+	}
+
+	// 6. Test Apache 2.4 error log format
+	apacheErrLine := `[Mon Dec 07 01:25:10.123456 2026] [php:error] [pid 12345:tid 1400] [client 203.0.113.55:54321] PHP Fatal error: Uncaught Error in /var/www/html/index.php:12`
+	errRec := ParseErrorLogLine(apacheErrLine)
+	if errRec == nil {
+		t.Fatalf("expected Apache 2.4 error log line to parse")
+	}
+	if errRec.ClientIP != "203.0.113.55" || errRec.Level != "error" {
+		t.Fatalf("expected Apache error client 203.0.113.55 level error, got ip=%q level=%q", errRec.ClientIP, errRec.Level)
+	}
+}
+
+func TestApacheVirtualHostDiscovery(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "apache_access.log")
+	errPath := filepath.Join(tmp, "apache_error.log")
+	webRoot := filepath.Join(tmp, "public_html")
+	_ = os.MkdirAll(webRoot, 0755)
+	_ = os.WriteFile(logPath, []byte(""), 0644)
+	_ = os.WriteFile(errPath, []byte(""), 0644)
+
+	confPath := filepath.Join(tmp, "shop.example.com.conf")
+	confContent := `<VirtualHost *:80>
+    ServerName shop.example.com
+    ServerAlias www.shop.example.com
+    DocumentRoot "` + webRoot + `"
+    CustomLog "` + logPath + `" combined
+    ErrorLog "` + errPath + `"
+</VirtualHost>
+`
+	if err := os.WriteFile(confPath, []byte(confContent), 0644); err != nil {
+		t.Fatalf("write apache conf failed: %v", err)
+	}
+
+	sites := ScanNginxSites(tmp)
+	found := false
+	for _, s := range sites {
+		if s.Name == "shop.example.com" {
+			found = true
+			if s.ServerType != "apache" {
+				t.Fatalf("expected ServerType=apache, got %q", s.ServerType)
+			}
+			if s.RootDir != webRoot {
+				t.Fatalf("expected RootDir=%q, got %q", webRoot, s.RootDir)
+			}
+			if s.AccessLogPath != logPath {
+				t.Fatalf("expected AccessLogPath=%q, got %q", logPath, s.AccessLogPath)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected ScanNginxSites to discover Apache VirtualHost shop.example.com, got: %+v", sites)
 	}
 }
