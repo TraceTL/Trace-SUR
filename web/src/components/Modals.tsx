@@ -740,9 +740,16 @@ export const SecurityEventDetailDrawer: React.FC<{
                           )}
                           {detail.is_blocked_now && (
                             <span className="px-2 py-0.5 rounded-full bg-gred-tint text-gred text-[11px] font-sans font-semibold">
-                              内核防火墙封禁中
+                              {ev.category === 'ssh_brute' ? 'SSH 规则已验证' : 'Web 内核规则已验证'}
                             </span>
                           )}
+                          {detail.block_enforcement && !detail.is_blocked_now && (
+                            <span className="px-2 py-0.5 rounded-full bg-gyellow-tint text-[#B06000] text-[11px] font-sans font-semibold"
+                              title={detail.block_enforcement.note}>
+                              {detail.block_enforcement.state === 'expired' ? '封禁已到期' : '内核规则未验证'}
+                            </span>
+                          )}
+                          {ev.request_blocked && <span className="g-chip text-gred">本次请求已返回 403</span>}
                           {detail.uri_whitelisted && (
                             <span className="px-2 py-0.5 rounded-full bg-gblue-tint text-gblue text-[11px] font-sans font-semibold">
                               ✓ 目标 URL 已加白
@@ -810,7 +817,7 @@ export const SecurityEventDetailDrawer: React.FC<{
                           </button>
                         ))}
 
-                      {detail.is_blocked_now ? (
+                      {detail.is_blocked_now || detail.has_block_record ? (
                         <button
                           type="button"
                           disabled={busyAction}

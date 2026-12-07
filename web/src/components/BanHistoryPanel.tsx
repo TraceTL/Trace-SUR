@@ -3,7 +3,7 @@ import { Download, ShieldBan, ShieldCheck } from 'lucide-react';
 import { apiFetch, formatUnixTime } from '../api';
 
 const statuses: Record<string, string> = {
-  active: '生效中', expired: '到期解封', manual_unblock: '手动解封', whitelist_unblock: '加白解封', replaced: '已更新封禁',
+  active: '开放中的记录', expired: '到期解封', manual_unblock: '手动解封', whitelist_unblock: '加白解封', replaced: '已更新封禁', invalidated: '已撤销',
 };
 const sources: Record<string, string> = {
   manual: '手动', score_auto: '评分自动', cc_flood: 'CC 洪泛', ssh_brute: 'SSH 爆破',
@@ -27,6 +27,7 @@ interface BanRecord {
   unblocked_at: number;
   status: string;
   unblock_note: string;
+  enforcement?: { state: string; note?: string };
 }
 
 export function BanHistoryPanel({ refreshTick, notify, onReban, onChange }: {
@@ -111,7 +112,9 @@ export function BanHistoryPanel({ refreshTick, notify, onReban, onChange }: {
                 <td className="whitespace-nowrap px-4 py-3">{row.strike_count || '—'} / {row.total_ban_count}</td>
                 <td className="px-4 py-3">{formatUnixTime(row.created_at)}</td>
                 <td className="px-4 py-3">{row.expires_at ? formatUnixTime(row.expires_at) : '永久'}</td>
-                <td className="min-w-32 px-4 py-3"><div className={row.status === 'active' ? 'font-semibold text-gred' : 'font-medium'}>{statuses[row.status] || row.status}</div>
+                <td className="min-w-32 px-4 py-3"><div title={row.enforcement?.note} className="font-medium">
+                  {row.status === 'active' ? (row.enforcement?.state === 'verified' ? '内核规则已验证' : row.enforcement?.state === 'expired' ? '已到期' : '规则未验证') : (statuses[row.status] || row.status)}
+                </div>
                   {row.unblocked_at > 0 && <div>{formatUnixTime(row.unblocked_at)}</div>}{row.unblock_note && <div className="text-gmuted">{row.unblock_note}</div>}
                 </td>
                 <td className="px-4 py-3"><div className="flex min-w-32 flex-wrap gap-2">

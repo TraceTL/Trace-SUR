@@ -420,6 +420,11 @@ func (e *Engine) InspectEntry(ent *model.LogEntry) {
 		return
 	}
 	settings := e.store.GetSettings()
+	if ent.NodeID != "" && ent.NodeID != "local" {
+		// Agent traffic was served on another machine. This host's firewall cannot enforce it.
+		settings.Security.AutoMitigate = false
+		settings.Security.EmergencyPauseAllBans = true
+	}
 	sec := settings.Security
 	now := time.Now().Unix()
 
@@ -679,8 +684,11 @@ func (e *Engine) accumulateRiskAndMaybeBan(ent *model.LogEntry, settings model.P
 	strike := 0
 	strikeNote := ""
 	if sec.EnableTieredAutoBan {
-		var tieredDur int64
-		strike, tieredDur = e.store.NextAutoBanStrike(ent.RemoteIP)
+		next, tieredDur, err := e.store.PreviewAutoBanStrike(ent.RemoteIP)
+		if err != nil {
+			return false, curRisk, " · 无法核对阶梯记录，封禁未执行"
+		}
+		strike = next
 		dur = tieredDur
 		strikeNote = fmt.Sprintf(" (第%d次阶梯封禁 %s)", strike, formatDurationLabel(dur))
 	}
@@ -689,7 +697,7 @@ func (e *Engine) accumulateRiskAndMaybeBan(ent *model.LogEntry, settings model.P
 	}
 	reason := fmt.Sprintf("威胁评分达标自动封禁: %s (10分钟累计 %d/%d 分)%s", label, curRisk, thr, strikeNote)
 	if _, err := e.fw.BlockIPWithMeta(ent.RemoteIP, reason, ent.SiteID, "", dur, sourceType, strike); err != nil {
-		return false, curRisk, ""
+		return false, curRisk, " · IP 封禁未生效：" + err.Error()
 	}
 
 	mailBody := fmt.Sprintf("- **受攻站点**: %s\n- **封禁 IP**: `%s` (%s %s)\n- **触发原因**: %s\n- **目标路径**: `%s %s`\n- **阶梯时长**: %s（到期自动解封）",
@@ -845,6 +853,29 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 		}
 	}
 
+	verdict := e.evaluateWAF(ent, sec)
+	if verdict == nil {
+		return
+	}
+	e.recordWAFAlert(ent, settings, *verdict)
+}
+
+type wafVerdict struct {
+	score                                                 int
+	category, severity, label, ruleID, snippet, breakdown string
+}
+
+func (v wafVerdict) event(ent *model.LogEntry, summary string) model.SecurityEvent {
+	return model.SecurityEvent{
+		Timestamp: ent.Timestamp, NodeID: ent.NodeID, SiteID: ent.SiteID, SiteName: ent.Host,
+		Category: v.category, Severity: v.severity, AttackLabel: v.label, RuleID: v.ruleID,
+		AnomalyScore: v.score, ScoreBreakdown: summary, SourceIP: ent.RemoteIP,
+		Country: ent.Country, Province: ent.Province, City: ent.City, ISP: ent.ISP,
+		Method: ent.Method, TargetURI: ent.URI, UserAgent: ent.UserAgent, PayloadSnippet: v.snippet, HitCount: 1,
+	}
+}
+
+func (e *Engine) evaluateWAF(ent *model.LogEntry, sec model.SecurityPolicy) *wafVerdict {
 	threshold := resolveWAFThreshold(sec)
 	totalScore := 0
 	var breakdowns []string
@@ -1207,48 +1238,32 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 	}
 
 	if totalScore < threshold || topCat == "" {
-		return
+		return nil
 	}
 
 	if totalScore >= 8 {
 		topSev = "critical"
 	}
 
-	autoBanned, rollingRisk, strikeNote := e.accumulateRiskAndMaybeBan(ent, settings, totalScore, topLabel, "score_auto")
-	scoreSummary := fmt.Sprintf("本次 %d 分 (10分钟累计 %d 分): %s%s", totalScore, rollingRisk, strings.Join(breakdowns, " + "), strikeNote)
+	return &wafVerdict{score: totalScore, category: topCat, severity: topSev, label: topLabel,
+		ruleID: topRuleID, snippet: topSnippet, breakdown: strings.Join(breakdowns, " + ")}
+}
 
-	_ = e.store.RecordSecurityEvent(model.SecurityEvent{
-		Timestamp:      ent.Timestamp,
-		NodeID:         ent.NodeID,
-		SiteID:         ent.SiteID,
-		SiteName:       ent.Host,
-		Category:       topCat,
-		Severity:       topSev,
-		AttackLabel:    topLabel,
-		RuleID:         topRuleID,
-		AnomalyScore:   totalScore,
-		ScoreBreakdown: scoreSummary,
-		SourceIP:       ent.RemoteIP,
-		Country:        ent.Country,
-		Province:       ent.Province,
-		City:           ent.City,
-		ISP:            ent.ISP,
-		Method:         ent.Method,
-		TargetURI:      ent.URI,
-		UserAgent:      ent.UserAgent,
-		PayloadSnippet: topSnippet,
-		AutoBanned:     autoBanned,
-		HitCount:       1,
-	})
+func (e *Engine) recordWAFAlert(ent *model.LogEntry, settings model.PanelSettings, verdict wafVerdict) {
+	autoBanned, rollingRisk, strikeNote := e.accumulateRiskAndMaybeBan(ent, settings, verdict.score, verdict.label, "score_auto")
+	scoreSummary := fmt.Sprintf("本次 %d 分 (10分钟累计 %d 分): %s%s", verdict.score, rollingRisk, verdict.breakdown, strikeNote)
+	event := verdict.event(ent, scoreSummary)
+	event.AutoBanned = autoBanned
+	_ = e.store.RecordSecurityEvent(event)
 
-	if (topSev == "critical" || autoBanned) && settings.Webhook.OnWebVuln {
+	if (verdict.severity == "critical" || autoBanned) && settings.Webhook.OnWebVuln {
 		e.webhook.NotifyIfAllowed(
 			settings.Webhook,
-			"waf_"+topCat+"_"+ent.RemoteIP,
+			"waf_"+verdict.category+"_"+ent.RemoteIP,
 			"高危 Web 漏洞利用攻击告警",
 			fmt.Sprintf("- **攻击类型**: %s (`%s`)\n- **异常评分**: %s\n- **目标站点**: %s\n- **攻击源 IP**: `%s` (%s %s)\n- **请求路径**: `%s %s`\n- **自动处置**: %s",
-				topLabel, topRuleID, scoreSummary, ent.Host, ent.RemoteIP, ent.Country, ent.Province, ent.Method, ent.URI,
-				boolStr(autoBanned, "已由内核防火墙自动拦截(80/443)", "已审计记录")),
+				verdict.label, verdict.ruleID, scoreSummary, ent.Host, ent.RemoteIP, ent.Country, ent.Province, ent.Method, ent.URI,
+				boolStr(autoBanned, "Web IP 封禁已执行", "已审计记录")),
 		)
 	}
 }

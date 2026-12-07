@@ -1153,7 +1153,7 @@ export const SecurityPage: React.FC<{
                 <option value="all">全部等级</option><option value="critical">严重</option><option value="high">高危</option><option value="medium">中危</option><option value="low">低危</option>
               </select></label>
               <label>处置状态<select className="g-input !py-1.5" value={banStatus} onChange={(e) => setBanStatus(e.target.value)}>
-                <option value="all">全部状态</option><option value="banned">已自动封禁</option><option value="alert_only">仅告警</option>
+                <option value="all">全部状态</option><option value="request_blocked">请求已阻断</option><option value="banned">曾触发 IP 封禁</option><option value="alert_only">仅告警</option>
               </select></label>
               <button type="submit" className="g-btn-secondary !text-xs">查询</button>
             </form>
@@ -1222,9 +1222,11 @@ export const SecurityPage: React.FC<{
                             <FileSearch className="w-3 h-3" />
                             详情 / 加白
                           </button>
-                          {ev.auto_banned ? (
+                          {ev.request_blocked ? (
+                            <span className="px-2.5 py-1 rounded-full bg-gred-tint text-gred font-medium text-[11px]">已阻断请求 (403)</span>
+                          ) : ev.auto_banned ? (
                             <span className="px-2.5 py-1 rounded-full bg-gred-tint text-gred font-medium text-[11px]">
-                              已自动封禁
+                              曾记录 IP 封禁
                             </span>
                           ) : (
                             <button

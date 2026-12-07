@@ -129,6 +129,13 @@ func runServerCmd(args []string) {
 	dataDir := fs.String("data", defaultDataDir(), "Data storage directory")
 	portOverride := fs.Int("port", 0, "Override HTTP listen port")
 	autoSeed := fs.Bool("seed-demo", false, "Seed initial demo sites and traffic")
+	wafListen := fs.String("waf-listen", "", "Inline WAF loopback listener, e.g. 127.0.0.1:9180")
+	wafMaxBody := fs.Int64("waf-max-body", 1<<20, "Largest request body inspected by the inline WAF, in bytes")
+	var wafRoutes []string
+	fs.Func("waf-route", "Domain=http://loopback:port (repeat for each protected site)", func(route string) error {
+		wafRoutes = append(wafRoutes, route)
+		return nil
+	})
 	_ = fs.Parse(args)
 	enricher.StartPublicEgressDiscovery()
 
@@ -234,6 +241,32 @@ func runServerCmd(args []string) {
 	log.Printf("  数据存储目录: %s", *dataDir)
 	log.Printf("========================================================")
 
+	var wafSrv *http.Server
+	if *wafListen != "" || len(wafRoutes) != 0 {
+		host, port, err := net.SplitHostPort(*wafListen)
+		ip := net.ParseIP(host)
+		if err != nil || ip == nil || !ip.IsLoopback() || port == "0" {
+			log.Fatal("[trace] inline WAF requires a loopback listener with an explicit port")
+		}
+		listener, err := net.Listen("tcp", *wafListen)
+		if err != nil {
+			log.Fatalf("[trace] WAF listener: %v", err)
+		}
+		handler, err := secEng.NewInlineWAF(listener.Addr(), wafRoutes, *wafMaxBody)
+		if err != nil {
+			_ = listener.Close()
+			log.Fatalf("[trace] WAF configuration: %v", err)
+		}
+		wafSrv = &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 25 * time.Second,
+			IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10}
+		log.Printf("[trace] 在线 WAF 正在监听 %s，已配置 %d 个站点路由", listener.Addr(), len(wafRoutes))
+		go func() {
+			if err := wafSrv.Serve(listener); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("[trace] WAF listener stopped: %v", err)
+			}
+		}()
+	}
+
 	go func() {
 		var serveErr error
 		if proto == "https" {
@@ -252,6 +285,9 @@ func runServerCmd(args []string) {
 	log.Printf("[trace] shutting down gracefully...")
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
+	if wafSrv != nil {
+		_ = wafSrv.Shutdown(ctx)
+	}
 	_ = httpSrv.Shutdown(ctx)
 }
 
@@ -583,7 +619,10 @@ func cleanupFirewallCLI(dataDir string) {
 	}
 	defer store.Close()
 	fw := firewall.NewManager(store)
-	fw.CleanupAll()
+	if err := fw.CleanupAll(); err != nil {
+		fmt.Printf("清理防火墙规则失败: %v\n", err)
+		return
+	}
 	fw.Stop()
 }
 

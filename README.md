@@ -1,8 +1,35 @@
-# Trace 网站监控与安全分析面板 (`v2.5.0` · `TraceTL/Trace-SUR`)
+# Trace 网站监控与安全分析面板 (`v2.5.1` · `TraceTL/Trace-SUR`)
 
 **Trace** 是一款独立、零外部依赖的服务器网站日志实时监控、流量分析与主动安全防御面板。完整适配 **Nginx 与 Apache**，同时兼容 **宝塔面板 (`bt.cn`)** 与 **无宝塔的原生 Linux 环境**（Ubuntu / Debian / CentOS / Rocky / AlmaLinux），内置离线 `ip2region` 归属地库、语义检测引擎、云端规则热同步与服务器文件隔离库。
 
 ---
+
+## v2.5.1 安全修复
+
+- SSH 自动封禁只采信通过来源核对和完整格式校验的 `sshd` journald 记录。传统文本日志仍记录事件。升级时会尝试撤销旧版无法确认来源的 SSH 封禁，保留历史。
+- 手动与自动 Web IP 封禁以及 SSH 封禁共用内核规则回读。SSH 使用系统实际监听端口，Web 范围是 TCP 80/443。面板根据当前规则显示状态。套用 CDN 时，宿主机内核匹配的是连接对端，访客请求需要由可见请求内容的 Web 层处理。
+- 在线 WAF 可以在向应用转发前检查请求。命中规则立即返回 `403`，安全事件标记为「已阻断请求」。这项功能需要网站流量接入在线 WAF 网关。
+
+### 接入在线 WAF
+
+在现有 `trace server` 启动参数后追加以下选项。将 `example.com` 替换成站点域名，`8081` 替换成站点在本机的 HTTP 上游端口。多个站点可重复使用 `--waf-route`。
+
+```text
+--waf-listen 127.0.0.1:9180 --waf-route example.com=http://127.0.0.1:8081
+```
+
+在该域名的 Nginx 公开入口保留现有 TLS 配置，将需要保护的应用请求转发到网关。上游应用通过本机端口提供服务，公开入口应统一经过网关。
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:9180;
+    proxy_set_header Host $host;
+    proxy_set_header X-Trace-Client-IP $remote_addr;
+    proxy_set_header X-Trace-Client-Proto $scheme;
+}
+```
+
+网关检查请求路径、查询参数和请求体。默认完整读取不超过 1 MiB 的请求体，可用 `--waf-max-body` 调整上限，超限返回 `413`。当前支持普通 HTTP 代理流量，压缩请求体返回 `415`，协议升级请求返回 `400`。
 
 ## v2.5.0 更新
 

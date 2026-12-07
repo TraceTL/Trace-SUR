@@ -595,11 +595,14 @@ CREATE INDEX IF NOT EXISTS idx_ban_hist_created ON ban_history(created_at DESC);
 		`ALTER TABLE security_events ADD COLUMN anomaly_score INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE security_events ADD COLUMN score_breakdown TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE security_events ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE security_events ADD COLUMN request_blocked INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE daily_spider_stats ADD COLUMN verified_requests INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE daily_spider_stats ADD COLUMN fake_requests INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE webshell_findings ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE webshell_findings ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`,
 		`ALTER TABLE webshell_findings ADD COLUMN quarantine_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE blocked_ips ADD COLUMN kernel_driver TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE blocked_ips ADD COLUMN kernel_ports TEXT NOT NULL DEFAULT '[]'`,
 	} {
 		_, _ = e.statsDB.Exec(colDDL)
 	}

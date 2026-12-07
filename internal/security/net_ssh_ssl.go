@@ -9,14 +9,12 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"trace-panel/internal/baota"
 	"trace-panel/internal/model"
 )
 
@@ -266,9 +264,13 @@ func parseProcHexIPv4(remAddr string) string {
 	return ip.String()
 }
 
-var sshFailRegex = regexp.MustCompile(`(?:Failed password for (?:invalid user )?|Invalid user )(\S+) from ([0-9a-fA-F\.:]+)`)
-
 func (e *Engine) watchSSHAuthLog() {
+	if jBin, err := exec.LookPath("journalctl"); err == nil {
+		if conn, err := os.Stat("/run/systemd/journal/socket"); err == nil && conn.Mode()&os.ModeSocket != 0 {
+			e.watchSSHJournald(jBin)
+			return
+		}
+	}
 	candidates := []string{"/var/log/auth.log", "/var/log/secure"}
 	var logPath string
 	for _, c := range candidates {
@@ -278,14 +280,7 @@ func (e *Engine) watchSSHAuthLog() {
 		}
 	}
 
-	// Modern Debian 12 / Ubuntu 24.04+ fallback: stream systemd-journald when rsyslog flat files are absent
 	if logPath == "" {
-		if runtime.GOOS == "linux" {
-			if jBin, err := exec.LookPath("journalctl"); err == nil && jBin != "" {
-				e.watchSSHJournald(jBin)
-				return
-			}
-		}
 		e.sshLogSource.Store("inactive")
 		return
 	}
@@ -309,8 +304,8 @@ func (e *Engine) watchSSHAuthLog() {
 			return
 		default:
 			line, readErr := reader.ReadString('\n')
-			if len(line) > 0 {
-				e.processSSHLogLine(line, failCounts, &windowSlot)
+			if failure, ok := parseSSHSyslog(line); ok {
+				e.processSSHFailure(failure, failCounts, &windowSlot)
 			}
 			if readErr != nil {
 				time.Sleep(1 * time.Second)
@@ -330,7 +325,7 @@ func (e *Engine) watchSSHJournald(journalBin string) {
 			return
 		default:
 		}
-		cmd := exec.Command(journalBin, "-f", "-n", "0", "-u", "ssh", "-u", "sshd", "-o", "cat")
+		cmd := exec.Command(journalBin, "-f", "-n", "0", "-u", "ssh.service", "-u", "sshd.service", "-u", "ssh@*.service", "-u", "sshd@*.service", "-o", "json")
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			time.Sleep(5 * time.Second)
@@ -353,8 +348,14 @@ func (e *Engine) watchSSHJournald(journalBin string) {
 		}()
 
 		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 8192), 1024*1024)
 		for sc.Scan() {
-			e.processSSHLogLine(sc.Text(), failCounts, &windowSlot)
+			if failure, ok := parseSSHJournal(sc.Bytes()); ok {
+				e.processSSHFailure(failure, failCounts, &windowSlot)
+			}
+		}
+		if sc.Err() != nil {
+			_ = cmd.Process.Kill()
 		}
 		close(doneCh)
 		_ = cmd.Wait()
@@ -362,17 +363,12 @@ func (e *Engine) watchSSHJournald(journalBin string) {
 	}
 }
 
-func (e *Engine) processSSHLogLine(line string, failCounts map[string]int, windowSlot *int64) {
+func (e *Engine) processSSHFailure(failure sshFailure, failCounts map[string]int, windowSlot *int64) {
 	settings := e.store.GetSettings()
 	if !settings.Security.EnableSSHGuard {
 		return
 	}
-	m := sshFailRegex.FindStringSubmatch(line)
-	if len(m) != 3 {
-		return
-	}
-	user := m[1]
-	ip := m[2]
+	user, ip := failure.user, failure.ip
 	if e.isWhitelisted(ip, "") {
 		return
 	}
@@ -384,8 +380,11 @@ func (e *Engine) processSSHLogLine(line string, failCounts map[string]int, windo
 			delete(failCounts, k)
 		}
 	}
-	failCounts[ip]++
-	cnt := failCounts[ip]
+	cnt := 1
+	if failure.trusted {
+		failCounts[ip]++
+		cnt = failCounts[ip]
+	}
 
 	geo := e.locator.Lookup(ip)
 	maxFails := settings.Security.SSHMaxFails
@@ -394,24 +393,20 @@ func (e *Engine) processSSHLogLine(line string, failCounts map[string]int, windo
 	}
 	banned := false
 	actionNote := "仅审计告警"
+	if !failure.trusted {
+		actionNote = "日志缺少可验证的 sshd 来源，仅审计告警"
+	}
 	// SSH auto-ban runs independently of Web AutoMitigate so SSH brute force is always stopped in time,
 	// while still honoring the global EmergencyPauseAllBans kill-switch.
 	shouldAutoBan := (settings.Security.SSHAutoBan || settings.Security.EnableSSHPortBlock) && !settings.Security.EmergencyPauseAllBans
-	if shouldAutoBan && cnt >= maxFails {
+	if shouldAutoBan && failure.trusted && cnt == maxFails {
 		dur := settings.Security.AutoBanDurationSec
-		strike := 0
-		strikeNote := ""
-		if settings.Security.SSHTieredBan {
-			var tieredDur int64
-			strike, tieredDur = e.store.NextSSHBanStrike(ip)
-			dur = tieredDur
-			strikeNote = fmt.Sprintf(" (24h第%d次违犯·阶梯封禁%d分钟)", strike, dur/60)
-		}
-		reason := fmt.Sprintf("自动防御: SSH 暴力破解 (%s 失败 %d 次)%s", user, cnt, strikeNote)
-		btEnv := baota.DetectEnv(settings.BaotaCompatMode, 0)
-		if _, bErr := e.fw.BlockSSHWithStrike(ip, reason, btEnv.SSHPort, dur, strike); bErr == nil {
+		reason := fmt.Sprintf("自动防御: SSH 暴力破解 (%s 失败 %d 次)", user, cnt)
+		if rec, bErr := e.fw.BlockSSHAuto(ip, reason, dur, settings.Security.SSHTieredBan); bErr == nil {
 			banned = true
-			actionNote = fmt.Sprintf("已由独立 SSH 监狱限时封禁端口 %d%s", btEnv.SSHPort, strikeNote)
+			actionNote = fmt.Sprintf("已回读内核 SSH 拦截规则（%s）", rec.Backend)
+		} else {
+			actionNote = "SSH 封禁未生效：" + bErr.Error()
 		}
 	}
 

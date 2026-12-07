@@ -428,7 +428,7 @@ export const SSLGuardPage: React.FC<{
                       </button>
                       {ev.auto_banned ? (
                         <span className="px-2.5 py-0.5 rounded-full bg-gred-tint text-gred font-medium">
-                          已自动封禁
+                          曾记录 SSH 封禁
                         </span>
                       ) : (
                         <button

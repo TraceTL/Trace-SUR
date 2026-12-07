@@ -7,15 +7,19 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag version (e.g. v2.5.0)'
+        description: 'Release tag version (e.g. v2.5.1)'
         required: true
-        default: 'v2.5.0'
+        default: 'v2.5.1'
 
 permissions:
   contents: write
 
 jobs:
+  firewall-check:
+    uses: ./.github/workflows/firewall-test.yml
+
   release:
+    needs: firewall-check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Private Repository

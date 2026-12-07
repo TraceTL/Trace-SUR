@@ -65,7 +65,7 @@ export const FirewallPage: React.FC<{
                 label: (
                   <>
                     <ShieldBan className="w-3.5 h-3.5" />
-                    已封禁黑名单 ({items.length})
+                    封禁记录 ({items.length})
                   </>
                 ),
               },
@@ -103,7 +103,7 @@ export const FirewallPage: React.FC<{
                 <tr>
                   <th className="py-3.5 px-5">封禁目标 (IP / CIDR)</th>
                   <th className="py-3.5 px-4">封禁原因</th>
-                  <th className="py-3.5 px-4">生效防火墙驱动</th>
+                  <th className="py-3.5 px-4">驱动与生效状态</th>
                   <th className="py-3.5 px-4">封禁时间</th>
                   <th className="py-3.5 px-4">到期解封时间</th>
                   <th className="py-3.5 px-5 text-right">操作</th>
@@ -121,7 +121,12 @@ export const FirewallPage: React.FC<{
                   <tr key={b.ip} className="hover:bg-gsurface/60">
                     <td className="py-3 px-5 font-mono font-semibold text-gred">{b.ip}</td>
                     <td className="py-3 px-4 text-gtext">{b.reason}</td>
-                    <td className="py-3 px-4 font-mono text-gmuted">{b.backend}</td>
+                    <td className="py-3 px-4 text-gmuted">
+                      <div className="font-mono">{b.backend}</div>
+                      {b.enforcement && <div title={b.enforcement.note} className={b.enforcement.state === 'verified' ? 'text-ggreen' : 'text-[#B06000]'}>
+                        {b.enforcement.state === 'verified' ? '内核规则已验证' : b.enforcement.state === 'expired' ? '记录已到期' : '内核规则未验证'}
+                      </div>}
+                    </td>
                     <td className="py-3 px-4 text-gmuted">{formatUnixTime(b.created_at)}</td>
                     <td className="py-3 px-4">
                       {b.expires_at === 0 ? (

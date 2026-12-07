@@ -615,7 +615,7 @@ func (e *Engine) GetTopIPsFiltered(nodeID, siteID string, startTS, endTS int64, 
 	case "human":
 		extraConds = append(extraConds, "spider_name = ''")
 	case "blocked":
-		extraConds = append(extraConds, "ip IN (SELECT ip FROM blocked_ips WHERE expires_at = 0 OR expires_at > ?)")
+		extraConds = append(extraConds, "ip IN (SELECT ip FROM blocked_ips WHERE site_id != 'ssh_jail' AND (expires_at = 0 OR expires_at > ?))")
 		args = append(args, time.Now().Unix())
 	}
 	if hideLocal {
@@ -1072,11 +1072,16 @@ type sqlExecutor interface {
 }
 
 func saveBlockedIP(db sqlExecutor, b model.BlockedIP) error {
-	_, err := db.Exec(`INSERT INTO blocked_ips(ip, reason, site_id, backend, created_at, expires_at, created_by)
-		VALUES(?,?,?,?,?,?,?)
+	ports, err := json.Marshal(b.KernelPorts)
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(`INSERT INTO blocked_ips(ip, reason, site_id, backend, created_at, expires_at, created_by, kernel_driver, kernel_ports)
+		VALUES(?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(ip) DO UPDATE SET reason=excluded.reason, site_id=excluded.site_id, backend=excluded.backend,
-		created_at=excluded.created_at, expires_at=excluded.expires_at, created_by=excluded.created_by`,
-		b.IP, b.Reason, b.SiteID, b.Backend, b.CreatedAt, b.ExpiresAt, b.CreatedBy)
+		created_at=excluded.created_at, expires_at=excluded.expires_at, created_by=excluded.created_by,
+		kernel_driver=excluded.kernel_driver, kernel_ports=excluded.kernel_ports`,
+		b.IP, b.Reason, b.SiteID, b.Backend, b.CreatedAt, b.ExpiresAt, b.CreatedBy, b.KernelDriver, string(ports))
 	return err
 }
 
@@ -1086,38 +1091,48 @@ func (e *Engine) RemoveBlockedIP(ip string) error {
 }
 
 func (e *Engine) FindBlockedIP(ip string) (model.BlockedIP, error) {
-	var b model.BlockedIP
-	err := e.statsDB.QueryRow(`SELECT ip, reason, site_id, backend, created_at, expires_at, created_by FROM blocked_ips WHERE ip = ?`, ip).
-		Scan(&b.IP, &b.Reason, &b.SiteID, &b.Backend, &b.CreatedAt, &b.ExpiresAt, &b.CreatedBy)
+	b, err := scanBlockedIP(e.statsDB.QueryRow(selectBlockedIP+` WHERE ip = ?`, ip))
 	if err == sql.ErrNoRows {
 		err = nil
 	}
 	return b, err
 }
 
+const selectBlockedIP = `SELECT ip, reason, site_id, backend, created_at, expires_at, created_by, kernel_driver, kernel_ports FROM blocked_ips`
+
+func scanBlockedIP(row interface{ Scan(...any) error }) (model.BlockedIP, error) {
+	var b model.BlockedIP
+	var ports string
+	if err := row.Scan(&b.IP, &b.Reason, &b.SiteID, &b.Backend, &b.CreatedAt, &b.ExpiresAt, &b.CreatedBy, &b.KernelDriver, &ports); err != nil {
+		return b, err
+	}
+	return b, json.Unmarshal([]byte(ports), &b.KernelPorts)
+}
+
 func (e *Engine) ListBlockedIPs() ([]model.BlockedIP, error) {
-	rows, err := e.statsDB.Query(`SELECT ip, reason, site_id, backend, created_at, expires_at, created_by FROM blocked_ips ORDER BY created_at DESC`)
+	rows, err := e.statsDB.Query(selectBlockedIP + ` ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var list []model.BlockedIP
 	for rows.Next() {
-		var b model.BlockedIP
-		if rows.Scan(&b.IP, &b.Reason, &b.SiteID, &b.Backend, &b.CreatedAt, &b.ExpiresAt, &b.CreatedBy) == nil {
-			list = append(list, b)
+		b, err := scanBlockedIP(rows)
+		if err != nil {
+			return nil, err
 		}
+		list = append(list, b)
 	}
 	if list == nil {
 		list = []model.BlockedIP{}
 	}
-	return list, nil
+	return list, rows.Err()
 }
 
 func (e *Engine) GetBlockedIPSet() map[string]bool {
 	set := make(map[string]bool)
 	now := time.Now().Unix()
-	rows, err := e.statsDB.Query(`SELECT ip, expires_at FROM blocked_ips`)
+	rows, err := e.statsDB.Query(`SELECT ip, expires_at FROM blocked_ips WHERE site_id != 'ssh_jail'`)
 	if err == nil {
 		for rows.Next() {
 			var ip string

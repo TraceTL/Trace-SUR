@@ -34,7 +34,7 @@ import (
 	"trace-panel/internal/updater"
 )
 
-const PanelVersion = "2.5.0"
+const PanelVersion = "2.5.1"
 
 type Server struct {
 	store     *storage.Engine
@@ -932,6 +932,16 @@ func (s *Server) handleSpiders(w http.ResponseWriter, r *http.Request) {
 		list = []model.SpiderStat{}
 	}
 	fakeIPs := s.store.GetFakeSpiderIPsFiltered(nodeID, siteID, startTS, endTS, q.Get("fake_ip"), q.Get("fake_location"), 50)
+	var candidates []string
+	for _, item := range fakeIPs {
+		if item.IsBlocked {
+			candidates = append(candidates, item.IP)
+		}
+	}
+	verified := s.verifyWebBlockCandidates(candidates)
+	for i := range fakeIPs {
+		fakeIPs[i].IsBlocked = verified[fakeIPs[i].IP]
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items":    list,
 		"series":   series,
@@ -980,13 +990,45 @@ func (s *Server) handleIPs(w http.ResponseWriter, r *http.Request) {
 	if ips == nil {
 		ips = []model.IPStat{}
 	}
+	var candidates []string
+	for _, item := range ips {
+		if item.IsBlocked {
+			candidates = append(candidates, item.IP)
+		}
+	}
+	verified := s.verifyWebBlockCandidates(candidates)
+	filtered := ips[:0]
+	for _, item := range ips {
+		item.IsBlocked = verified[item.IP]
+		if q.Get("role") != "blocked" || item.IsBlocked {
+			filtered = append(filtered, item)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"items":              ips,
+		"items":              filtered,
 		"provinces":          provinces,
 		"countries":          countries,
 		"isps":               isps,
 		"hide_local_default": s.store.GetSettings().GlobalFilter.IsHideLocalTraffic(),
 	})
+}
+
+func (s *Server) verifyWebBlockCandidates(ips []string) map[string]bool {
+	verified := make(map[string]bool, len(ips))
+	if s.fw == nil || len(ips) == 0 {
+		return verified
+	}
+	var candidates []model.BlockedIP
+	for _, ip := range ips {
+		if block, err := s.store.FindBlockedIP(ip); err == nil && block.IP != "" && block.SiteID != "ssh_jail" {
+			candidates = append(candidates, block)
+		}
+	}
+	s.fw.VerifyBlocks(candidates)
+	for _, block := range candidates {
+		verified[block.IP] = block.RuleEnforcement.State == "verified"
+	}
+	return verified
 }
 
 func (s *Server) handleURIs(w http.ResponseWriter, r *http.Request) {
@@ -1173,6 +1215,24 @@ func (s *Server) handleSecurityEventDetail(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
+	}
+	if event, ok := detail["event"].(model.SecurityEvent); ok {
+		detail["is_blocked_now"] = false
+		if s.fw != nil {
+			block, err := s.store.FindBlockedIP(event.SourceIP)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "无法核对内核封禁记录")
+				return
+			}
+			if block.IP != "" && (block.SiteID == "ssh_jail") == (event.Category == "ssh_brute") {
+				current := []model.BlockedIP{block}
+				s.fw.VerifyBlocks(current)
+				state := current[0].RuleEnforcement
+				detail["block_enforcement"] = state
+				detail["is_blocked_now"] = state.State == "verified"
+				detail["has_block_record"] = true
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, detail)
 }
@@ -1719,6 +1779,7 @@ func (s *Server) handleListBlocks(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.fw.VerifyBlocks(items)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"backend": s.fw.Backend(),
 		"items":   items,
@@ -1769,6 +1830,30 @@ func (s *Server) handleBanHistory(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if s.fw != nil {
+		var active []model.BlockedIP
+		var indexes []int
+		for i, item := range items {
+			if item.Status != "active" {
+				continue
+			}
+			block, err := s.store.FindBlockedIP(item.IP)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "无法核对封禁历史")
+				return
+			}
+			if block.IP == "" || block.SiteID != item.SiteID || block.CreatedAt != item.CreatedAt {
+				items[i].RuleEnforcement = &model.RuleEnforcement{State: "unverified", Note: "未找到对应的当前规则"}
+				continue
+			}
+			active = append(active, block)
+			indexes = append(indexes, i)
+		}
+		s.fw.VerifyBlocks(active)
+		for i, index := range indexes {
+			items[index].RuleEnforcement = active[i].RuleEnforcement
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items": items,

@@ -893,7 +893,7 @@ export const SettingsPage: React.FC<{
       diffs: [
         {
           label: 'Trace 核心二进制版本',
-          before: updInfo?.current_version || sysInfo?.version || '2.5.0',
+          before: updInfo?.current_version || sysInfo?.version || '2.5.1',
           after: updInfo?.latest_version || '最新发行版',
         },
       ],
@@ -2741,7 +2741,7 @@ export const SettingsPage: React.FC<{
                       GitHub 仓库一键在线平滑更新 ({upd.repo || 'TraceTL/Trace-SUR'})
                     </h3>
                   </div>
-                  <span className="text-[11px] font-mono text-gmuted">当前 v{sysInfo?.version || '2.5.0'}</span>
+                  <span className="text-[11px] font-mono text-gmuted">当前 v{sysInfo?.version || '2.5.1'}</span>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   <div>

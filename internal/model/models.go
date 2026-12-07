@@ -131,6 +131,7 @@ type SecurityEvent struct {
 	UserAgent      string `json:"user_agent"`
 	PayloadSnippet string `json:"payload_snippet"`
 	AutoBanned     bool   `json:"auto_banned"`
+	RequestBlocked bool   `json:"request_blocked,omitempty"`
 	HitCount       int64  `json:"hit_count"`
 }
 
@@ -609,34 +610,43 @@ type IPQueryFilter struct {
 }
 
 type BlockedIP struct {
-	IP        string `json:"ip"`
-	Reason    string `json:"reason"`
-	SiteID    string `json:"site_id"`
-	Backend   string `json:"backend"`
-	CreatedAt int64  `json:"created_at"`
-	ExpiresAt int64  `json:"expires_at"`
-	CreatedBy string `json:"created_by"`
+	IP              string           `json:"ip"`
+	Reason          string           `json:"reason"`
+	SiteID          string           `json:"site_id"`
+	Backend         string           `json:"backend"`
+	CreatedAt       int64            `json:"created_at"`
+	ExpiresAt       int64            `json:"expires_at"`
+	CreatedBy       string           `json:"created_by"`
+	KernelDriver    string           `json:"kernel_driver,omitempty"`
+	KernelPorts     []int            `json:"kernel_ports,omitempty"`
+	RuleEnforcement *RuleEnforcement `json:"enforcement,omitempty"`
+}
+
+type RuleEnforcement struct {
+	State string `json:"state"`
+	Note  string `json:"note,omitempty"`
 }
 
 // BanHistoryRecord preserves the full lifecycle of every automatic or manual IP ban.
 type BanHistoryRecord struct {
-	ID            int64  `json:"id"`
-	IP            string `json:"ip"`
-	Country       string `json:"country"`
-	Province      string `json:"province"`
-	City          string `json:"city"`
-	ISP           string `json:"isp"`
-	SourceType    string `json:"source_type"` // "score_auto"|"cc_flood"|"ssh_brute"|"geo_block"|"brute_scan"|"custom_rule"|"manual"
-	Reason        string `json:"reason"`
-	SiteID        string `json:"site_id"`
-	Backend       string `json:"backend"`
-	StrikeCount   int    `json:"strike_count"`
-	TotalBanCount int    `json:"total_ban_count"`
-	CreatedAt     int64  `json:"created_at"`
-	ExpiresAt     int64  `json:"expires_at"`
-	UnblockedAt   int64  `json:"unblocked_at"`
-	Status        string `json:"status"` // "active"|"expired"|"manual_unblock"|"whitelist_unblock"
-	UnblockNote   string `json:"unblock_note"`
+	ID              int64            `json:"id"`
+	IP              string           `json:"ip"`
+	Country         string           `json:"country"`
+	Province        string           `json:"province"`
+	City            string           `json:"city"`
+	ISP             string           `json:"isp"`
+	SourceType      string           `json:"source_type"` // "score_auto"|"cc_flood"|"ssh_brute"|"geo_block"|"brute_scan"|"custom_rule"|"manual"
+	Reason          string           `json:"reason"`
+	SiteID          string           `json:"site_id"`
+	Backend         string           `json:"backend"`
+	StrikeCount     int              `json:"strike_count"`
+	TotalBanCount   int              `json:"total_ban_count"`
+	CreatedAt       int64            `json:"created_at"`
+	ExpiresAt       int64            `json:"expires_at"`
+	UnblockedAt     int64            `json:"unblocked_at"`
+	Status          string           `json:"status"` // "active"|"expired"|"manual_unblock"|"whitelist_unblock"
+	UnblockNote     string           `json:"unblock_note"`
+	RuleEnforcement *RuleEnforcement `json:"enforcement,omitempty"`
 }
 
 // SystemChangeLedger records every host-level modification Trace made so uninstall can restore cleanly.

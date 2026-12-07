@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +38,7 @@ type Manager struct {
 	webSyncTimer   *time.Timer
 	webSyncMu      sync.Mutex
 	stopCh         chan struct{}
+	sshRun         sshCommand
 }
 
 func (m *Manager) SetLocator(l *enricher.IPLocator) {
@@ -52,7 +55,6 @@ func NewManager(store *storage.Engine) *Manager {
 		stopCh:         make(chan struct{}),
 	}
 	m.loadInstallBootAdminIP()
-	m.initChainOrSet()
 	m.restorePersistedRules()
 	m.scheduleWebBlockSync()
 	go m.reaperLoop()
@@ -122,11 +124,11 @@ func (m *Manager) ProtectAdminIP(ip string) {
 	norm := parsed.String()
 	m.mu.Lock()
 	m.adminProtected[norm] = time.Now().Add(24 * time.Hour).Unix()
-	_ = m.applyKernelAllow(norm)
-	_ = m.removeKernelBlock(norm, 0)
 	m.mu.Unlock()
 	if m.store != nil {
-		_ = m.store.RemoveBlockedIP(norm)
+		if err := m.UnblockIPWithReason(norm, "whitelist_unblock", "已登录管理员地址豁免"); err != nil {
+			log.Printf("[firewall] 管理员 IP 解封失败: %v", err)
+		}
 	}
 }
 
@@ -150,104 +152,6 @@ func (m *Manager) isAdminProtectedLocked(norm string) bool {
 	return true
 }
 
-func (m *Manager) initChainOrSet() {
-	switch m.backend {
-	case "ipset":
-		_ = exec.Command("ipset", "create", "trace_allow", "hash:net", "-exist").Run()
-		_ = exec.Command("ipset", "create", "trace_allow6", "hash:net", "family", "inet6", "-exist").Run()
-		_ = exec.Command("ipset", "create", "trace_drop", "hash:net", "-exist").Run()
-		_ = exec.Command("ipset", "create", "trace_drop6", "hash:net", "family", "inet6", "-exist").Run()
-
-		// Purge any legacy v2.0 all-port INPUT drop rules first
-		_ = exec.Command("iptables", "-D", "INPUT", "-m", "set", "--match-set", "trace_drop", "src", "-j", "DROP").Run()
-		_ = exec.Command("ip6tables", "-D", "INPUT", "-m", "set", "--match-set", "trace_drop6", "src", "-j", "DROP").Run()
-
-		// Drop rule ONLY on TCP 80, 443
-		if exec.Command("iptables", "-C", "INPUT", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-m", "set", "--match-set", "trace_drop", "src", "-j", "DROP").Run() != nil {
-			_ = exec.Command("iptables", "-I", "INPUT", "1", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-m", "set", "--match-set", "trace_drop", "src", "-j", "DROP").Run()
-		}
-		if exec.Command("ip6tables", "-C", "INPUT", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-m", "set", "--match-set", "trace_drop6", "src", "-j", "DROP").Run() != nil {
-			_ = exec.Command("ip6tables", "-I", "INPUT", "1", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-m", "set", "--match-set", "trace_drop6", "src", "-j", "DROP").Run()
-		}
-		// Top-priority Allow set inserted at position 1 ABOVE trace_drop (CSF / OPNsense First-Match-Wins Anti-Lockout)
-		if exec.Command("iptables", "-C", "INPUT", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-m", "set", "--match-set", "trace_allow", "src", "-j", "ACCEPT").Run() != nil {
-			_ = exec.Command("iptables", "-I", "INPUT", "1", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-m", "set", "--match-set", "trace_allow", "src", "-j", "ACCEPT").Run()
-		}
-		if exec.Command("ip6tables", "-C", "INPUT", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-m", "set", "--match-set", "trace_allow6", "src", "-j", "ACCEPT").Run() != nil {
-			_ = exec.Command("ip6tables", "-I", "INPUT", "1", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-m", "set", "--match-set", "trace_allow6", "src", "-j", "ACCEPT").Run()
-		}
-
-	case "nftables":
-		_ = exec.Command("nft", "add", "table", "inet", "trace_filter").Run()
-		_ = exec.Command("nft", "add", "set", "inet", "trace_filter", "trace_allow", "{ type ipv4_addr; flags interval; }").Run()
-		_ = exec.Command("nft", "add", "set", "inet", "trace_filter", "trace_allow6", "{ type ipv6_addr; flags interval; }").Run()
-		_ = exec.Command("nft", "add", "set", "inet", "trace_filter", "trace_drop", "{ type ipv4_addr; flags interval; }").Run()
-		_ = exec.Command("nft", "add", "set", "inet", "trace_filter", "trace_drop6", "{ type ipv6_addr; flags interval; }").Run()
-		_ = exec.Command("nft", "add", "chain", "inet", "trace_filter", "input", "{ type filter hook input priority -10; policy accept; }").Run()
-		out, _ := exec.Command("nft", "list", "chain", "inet", "trace_filter", "input").CombinedOutput()
-		text := string(out)
-		if !strings.Contains(text, "@trace_allow") {
-			_ = exec.Command("nft", "add", "rule", "inet", "trace_filter", "input", "ip", "saddr", "@trace_allow", "accept").Run()
-			_ = exec.Command("nft", "add", "rule", "inet", "trace_filter", "input", "ip6", "saddr", "@trace_allow6", "accept").Run()
-		}
-		if !strings.Contains(text, "@trace_drop ") && !strings.Contains(text, "@trace_drop\n") {
-			_ = exec.Command("nft", "add", "rule", "inet", "trace_filter", "input", "tcp", "dport", "{ 80, 443 }", "ip", "saddr", "@trace_drop", "drop").Run()
-		}
-		if !strings.Contains(text, "@trace_drop6") {
-			_ = exec.Command("nft", "add", "rule", "inet", "trace_filter", "input", "tcp", "dport", "{ 80, 443 }", "ip6", "saddr", "@trace_drop6", "drop").Run()
-		}
-
-	case "iptables":
-		// Remove legacy all-port TRACE_DROP hook if present!
-		_ = exec.Command("iptables", "-D", "INPUT", "-j", "TRACE_DROP").Run()
-		_ = exec.Command("ip6tables", "-D", "INPUT", "-j", "TRACE_DROP").Run()
-
-		// Create strictly Web-port-scoped TRACE_WEB_DROP chain (80, 443 ONLY)
-		_ = exec.Command("iptables", "-N", "TRACE_WEB_DROP").Run()
-		if exec.Command("iptables", "-C", "INPUT", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-j", "TRACE_WEB_DROP").Run() != nil {
-			_ = exec.Command("iptables", "-I", "INPUT", "1", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-j", "TRACE_WEB_DROP").Run()
-		}
-		_ = exec.Command("ip6tables", "-N", "TRACE_WEB_DROP").Run()
-		if exec.Command("ip6tables", "-C", "INPUT", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-j", "TRACE_WEB_DROP").Run() != nil {
-			_ = exec.Command("ip6tables", "-I", "INPUT", "1", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-j", "TRACE_WEB_DROP").Run()
-		}
-	}
-
-	// Host NIC & public egress IP anti-lockout immunity
-	for _, selfIP := range enricher.GetHostSelfIPs() {
-		_ = m.applyKernelAllow(selfIP)
-	}
-}
-
-func (m *Manager) ensureSSHJailLocked(sshPort int) {
-	if sshPort <= 0 || sshPort > 65535 || sshPort == 80 || sshPort == 443 {
-		return
-	}
-	m.sshJailPort = sshPort
-	portStr := strconv.Itoa(sshPort)
-	switch m.backend {
-	case "ipset":
-		_ = exec.Command("ipset", "create", "trace_ssh_drop", "hash:net", "-exist").Run()
-		if exec.Command("iptables", "-C", "INPUT", "-p", "tcp", "--dport", portStr, "-m", "set", "--match-set", "trace_ssh_drop", "src", "-j", "DROP").Run() != nil {
-			_ = exec.Command("iptables", "-I", "INPUT", "1", "-p", "tcp", "--dport", portStr, "-m", "set", "--match-set", "trace_ssh_drop", "src", "-j", "DROP").Run()
-		}
-		if exec.Command("iptables", "-C", "INPUT", "-p", "tcp", "--dport", portStr, "-m", "set", "--match-set", "trace_allow", "src", "-j", "ACCEPT").Run() != nil {
-			_ = exec.Command("iptables", "-I", "INPUT", "1", "-p", "tcp", "--dport", portStr, "-m", "set", "--match-set", "trace_allow", "src", "-j", "ACCEPT").Run()
-		}
-	case "nftables":
-		_ = exec.Command("nft", "add", "set", "inet", "trace_filter", "trace_ssh_drop", "{ type ipv4_addr; flags interval; }").Run()
-		out, _ := exec.Command("nft", "list", "chain", "inet", "trace_filter", "input").CombinedOutput()
-		if !strings.Contains(string(out), "@trace_ssh_drop") {
-			_ = exec.Command("nft", "add", "rule", "inet", "trace_filter", "input", "tcp", "dport", portStr, "ip", "saddr", "@trace_ssh_drop", "drop").Run()
-		}
-	case "iptables":
-		_ = exec.Command("iptables", "-N", "TRACE_SSH_DROP").Run()
-		if exec.Command("iptables", "-C", "INPUT", "-p", "tcp", "--dport", portStr, "-j", "TRACE_SSH_DROP").Run() != nil {
-			_ = exec.Command("iptables", "-I", "INPUT", "1", "-p", "tcp", "--dport", portStr, "-j", "TRACE_SSH_DROP").Run()
-		}
-	}
-}
-
 func (m *Manager) restorePersistedRules() {
 	list, err := m.store.ListBlockedIPs()
 	if err != nil {
@@ -260,10 +164,46 @@ func (m *Manager) restorePersistedRules() {
 			continue
 		}
 		if item.SiteID == "ssh_jail" {
-			continue // Never re-apply stale SSH port blocks across restarts for extra anti-lockout safety
+			if item.KernelDriver == "" {
+				if err := m.UnblockIPWithReason(item.IP, "invalidated", "升级后撤销未验证来源的旧 SSH 封禁"); err != nil {
+					log.Printf("[firewall] 无法撤销旧 SSH 封禁 %s: %v", item.IP, err)
+				}
+			}
+			continue
 		}
-		_ = m.applyKernelBlock(item.IP)
+		if err := m.restoreWebBlock(item); err != nil {
+			log.Printf("[firewall] Web 封禁未能恢复 %s: %v", item.IP, err)
+		}
 	}
+}
+
+func (m *Manager) restoreWebBlock(item model.BlockedIP) error {
+	if err := m.checkBlockSafety(item.IP, ""); err != nil {
+		return m.UnblockIPWithReason(item.IP, "whitelist_unblock", err.Error())
+	}
+	prior := item
+	if item.KernelDriver == "" {
+		driver, err := m.kernelDriver(item.IP)
+		if err != nil {
+			return err
+		}
+		item.KernelDriver = driver
+		item.KernelPorts = []int{80, 443}
+		item.Backend = driver + " (80/443)"
+	}
+	rollback, err := m.installKernelBlock(item)
+	if err != nil {
+		return err
+	}
+	if prior.KernelDriver == "" {
+		if err := m.removeTrackedBlock(prior); err != nil {
+			return errors.Join(err, rollback())
+		}
+		if err := m.store.SaveBlockedIP(item); err != nil {
+			return errors.Join(err, rollback())
+		}
+	}
+	return nil
 }
 
 func normalizeIPOrCIDR(target string) (string, error) {
@@ -287,9 +227,19 @@ func (m *Manager) checkBlockSafety(norm, adminClientIP string) error {
 	if _, network, err := net.ParseCIDR(norm); err == nil {
 		protected := append(enricher.GetHostSelfIPs(), adminClientIP)
 		protected = append(protected, settings.WhitelistIPs...)
+		if settings.TrustedCDN {
+			protected = append(protected, enricher.BuiltinTrustedCDNCIDRs...)
+			protected = append(protected, settings.CustomCDNBlocks...)
+		}
 		for _, value := range protected {
 			if ip := net.ParseIP(value); ip != nil && network.Contains(ip) {
 				return fmt.Errorf("安全保护：网段 %s 包含受保护地址 %s", norm, value)
+			}
+			if prefix, err := netip.ParsePrefix(value); err == nil {
+				requested, _ := netip.ParsePrefix(norm)
+				if requested.Overlaps(prefix) {
+					return fmt.Errorf("安全保护：网段 %s 与受保护网段 %s 重叠", norm, value)
+				}
 			}
 		}
 	}
@@ -326,6 +276,9 @@ func (m *Manager) BlockIPWithMeta(target, reason, siteID, adminClientIP string, 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if port := m.store.GetSettings().Port; port == 80 || port == 443 {
+		return nil, fmt.Errorf("面板监听 %d 端口，无法安全启用宿主机 80/443 端口封禁", port)
+	}
 	if err := m.checkBlockSafety(norm, adminClientIP); err != nil {
 		return nil, err
 	}
@@ -339,8 +292,12 @@ func (m *Manager) BlockIPWithMeta(target, reason, siteID, adminClientIP string, 
 	if prior.SiteID == "ssh_jail" {
 		return nil, fmt.Errorf("%s 已有独立 SSH 封禁，须先解除该记录", norm)
 	}
-	if err := m.applyKernelBlock(norm); err != nil {
-		return nil, fmt.Errorf("防火墙未能封禁 %s (%s): %w", norm, m.backend, err)
+	if siteID == "ssh_jail" {
+		return nil, errors.New("SSH 保留标识不能用于 Web 封禁")
+	}
+	driver, err := m.kernelDriver(norm)
+	if err != nil {
+		return nil, err
 	}
 	loc := m.locator
 
@@ -360,13 +317,19 @@ func (m *Manager) BlockIPWithMeta(target, reason, siteID, adminClientIP string, 
 		createdBy = sourceType
 	}
 	rec := model.BlockedIP{
-		IP:        norm,
-		Reason:    reason,
-		SiteID:    siteID,
-		Backend:   m.backend + " (80/443)",
-		CreatedAt: now,
-		ExpiresAt: exp,
-		CreatedBy: createdBy,
+		IP:           norm,
+		Reason:       reason,
+		SiteID:       siteID,
+		Backend:      driver + " (80/443)",
+		CreatedAt:    now,
+		ExpiresAt:    exp,
+		CreatedBy:    createdBy,
+		KernelDriver: driver,
+		KernelPorts:  []int{80, 443},
+	}
+	rollback, err := m.installKernelBlock(rec)
+	if err != nil {
+		return nil, fmt.Errorf("Web 端口封禁未得到内核确认: %w", err)
 	}
 	hist := model.BanHistoryRecord{
 		IP:          norm,
@@ -386,11 +349,13 @@ func (m *Manager) BlockIPWithMeta(target, reason, siteID, adminClientIP string, 
 		hist.City = geo.City
 		hist.ISP = geo.ISP
 	}
-	if err := m.store.SaveBan(rec, hist); err != nil {
-		if prior.IP == "" {
-			return nil, errors.Join(err, m.removeKernelBlock(norm, 0))
+	if prior.IP != "" && prior.KernelDriver != driver {
+		if err := m.removeTrackedBlock(prior); err != nil {
+			return nil, errors.Join(fmt.Errorf("无法移除旧 Web 规则: %w", err), rollback())
 		}
-		return nil, err
+	}
+	if err := m.store.SaveBan(rec, hist); err != nil {
+		return nil, errors.Join(err, rollback())
 	}
 	m.scheduleWebBlockSyncLocked()
 	return &rec, nil
@@ -398,24 +363,22 @@ func (m *Manager) BlockIPWithMeta(target, reason, siteID, adminClientIP string, 
 
 // BlockSSH blocks an SSH brute-forcer in a physically isolated temporary jail ONLY on sshPort.
 func (m *Manager) BlockSSH(target, reason string, sshPort int, durationSec int64) (*model.BlockedIP, error) {
-	return m.BlockSSHWithStrike(target, reason, sshPort, durationSec, 0)
+	return m.blockSSH(target, reason, sshPort, durationSec, false)
 }
 
-func (m *Manager) BlockSSHWithStrike(target, reason string, sshPort int, durationSec int64, strike int) (*model.BlockedIP, error) {
+func (m *Manager) BlockSSHAuto(target, reason string, durationSec int64, tiered bool) (*model.BlockedIP, error) {
+	return m.blockSSH(target, reason, 0, durationSec, tiered)
+}
+
+func (m *Manager) blockSSH(target, reason string, sshPort int, durationSec int64, tiered bool) (*model.BlockedIP, error) {
 	norm, err := normalizeIPOrCIDR(target)
 	if err != nil {
 		return nil, err
 	}
-	if isIPv6Target(norm) {
+	if isIPv6Target(norm) || strings.Contains(norm, "/") {
 		return nil, errors.New("SSH 独立临时监狱当前仅对 IPv4 生效")
 	}
-	if sshPort <= 0 {
-		sshPort = 22
-	}
 	settings := m.store.GetSettings()
-	if sshPort == settings.Port {
-		return nil, errors.New("安全保护：禁止将面板端口设为 SSH 封禁端口")
-	}
 	// Mandatory anti-lockout time cap: 15 min ~ 7 days max (supports 15m -> 2h -> 24h -> 7d tiered recidive bans, never permanent)
 	if durationSec <= 0 || durationSec > 7*86400 {
 		durationSec = 900
@@ -436,21 +399,51 @@ func (m *Manager) BlockSSHWithStrike(target, reason string, sshPort int, duratio
 	if prior.IP != "" && prior.SiteID != "ssh_jail" {
 		return nil, fmt.Errorf("%s 已有 Web 封禁，须先解除该记录", norm)
 	}
-	m.ensureSSHJailLocked(sshPort)
-	if err := m.applySSHBlockLocked(norm, sshPort); err != nil {
-		return nil, fmt.Errorf("SSH 防火墙未能封禁 %s: %w", norm, err)
+	driver, err := m.kernelDriver(norm)
+	if err != nil {
+		return nil, err
+	}
+	ports, err := m.sshListeningPorts()
+	if err != nil {
+		return nil, err
+	}
+	if sshPort != 0 && !slices.Contains(ports, sshPort) {
+		return nil, fmt.Errorf("端口 %d 未被确认为 SSH 监听端口", sshPort)
+	}
+	for _, port := range ports {
+		if port == settings.Port || port == 80 || port == 443 {
+			return nil, fmt.Errorf("SSH 监听端口 %d 与面板或 Web 端口范围冲突", port)
+		}
+	}
+	if prior.IP != "" && (prior.KernelDriver != driver || !slices.Equal(prior.KernelPorts, ports)) {
+		if err := m.removeTrackedBlock(prior); err != nil {
+			return nil, fmt.Errorf("无法撤销原 SSH 规则: %w", err)
+		}
+	}
+	strike := 0
+	if tiered {
+		strike, durationSec, err = m.store.PreviewSSHBanStrike(norm)
+		if err != nil {
+			return nil, err
+		}
 	}
 	loc := m.locator
 
 	now := time.Now().Unix()
 	rec := model.BlockedIP{
-		IP:        norm,
-		Reason:    reason,
-		SiteID:    "ssh_jail",
-		Backend:   fmt.Sprintf("%s (SSH:%d 限时)", m.backend, sshPort),
-		CreatedAt: now,
-		ExpiresAt: now + durationSec,
-		CreatedBy: "ssh_guard",
+		IP:           norm,
+		Reason:       reason,
+		SiteID:       "ssh_jail",
+		Backend:      fmt.Sprintf("%s (SSH:%s 限时)", driver, kernelPortList(ports)),
+		CreatedAt:    now,
+		ExpiresAt:    now + durationSec,
+		CreatedBy:    "ssh_guard",
+		KernelDriver: driver,
+		KernelPorts:  ports,
+	}
+	rollback, err := m.installKernelBlock(rec)
+	if err != nil {
+		return nil, fmt.Errorf("SSH 防火墙未能封禁 %s: %w", norm, err)
 	}
 	hist := model.BanHistoryRecord{
 		IP:          norm,
@@ -471,10 +464,7 @@ func (m *Manager) BlockSSHWithStrike(target, reason string, sshPort int, duratio
 		hist.ISP = geo.ISP
 	}
 	if err := m.store.SaveBan(rec, hist); err != nil {
-		if prior.IP == "" {
-			return nil, errors.Join(err, m.removeKernelBlock(norm, sshPort))
-		}
-		return nil, err
+		return nil, errors.Join(err, rollback())
 	}
 	return &rec, nil
 }
@@ -497,11 +487,7 @@ func (m *Manager) UnblockIPWithReason(target, status, note string) error {
 	if current.IP == "" || status == "expired" && (current.ExpiresAt == 0 || current.ExpiresAt > time.Now().Unix()) {
 		return nil
 	}
-	sshPort := m.sshJailPort
-	if current.SiteID == "ssh_jail" {
-		_, _ = fmt.Sscanf(current.Backend, m.backend+" (SSH:%d", &sshPort)
-	}
-	if err := m.removeKernelBlock(norm, sshPort); err != nil {
+	if err := m.removeTrackedBlock(current); err != nil {
 		return err
 	}
 	if err := m.store.CloseBanHistory(norm, status, note); err != nil {
@@ -567,160 +553,24 @@ func isIPv6Target(norm string) bool {
 	return strings.Contains(norm, ":")
 }
 
-func (m *Manager) applyKernelAllow(norm string) error {
-	v6 := isIPv6Target(norm)
-	switch m.backend {
-	case "ipset":
-		setName := "trace_allow"
-		if v6 {
-			setName = "trace_allow6"
-		}
-		return exec.Command("ipset", "add", setName, norm, "-exist").Run()
-	case "nftables":
-		setName := "trace_allow"
-		if v6 {
-			setName = "trace_allow6"
-		}
-		return exec.Command("nft", "add", "element", "inet", "trace_filter", setName, "{ "+norm+" }").Run()
-	}
-	return nil
-}
-
-func (m *Manager) applyKernelBlock(norm string) error {
-	v6 := isIPv6Target(norm)
-	switch m.backend {
-	case "ipset":
-		setName := "trace_drop"
-		if v6 {
-			setName = "trace_drop6"
-		}
-		return exec.Command("ipset", "add", setName, norm, "-exist").Run()
-	case "nftables":
-		setName := "trace_drop"
-		if v6 {
-			setName = "trace_drop6"
-		}
-		return exec.Command("nft", "add", "element", "inet", "trace_filter", setName, "{ "+norm+" }").Run()
-	case "iptables":
-		bin := "iptables"
-		if v6 {
-			bin = "ip6tables"
-		}
-		if exec.Command(bin, "-C", "TRACE_WEB_DROP", "-s", norm, "-j", "DROP").Run() != nil {
-			return exec.Command(bin, "-A", "TRACE_WEB_DROP", "-s", norm, "-j", "DROP").Run()
-		}
-		return nil
-	case "ufw":
-		// Strictly scoped ONLY to TCP 80,443 — never touches SSH or panel ports!
-		return exec.Command("ufw", "insert", "1", "deny", "proto", "tcp", "from", norm, "to", "any", "port", "80,443").Run()
-	case "firewalld":
-		fam := "ipv4"
-		if v6 {
-			fam = "ipv6"
-		}
-		var added []string
-		for _, p := range []string{"80", "443"} {
-			rule := fmt.Sprintf("rule family=\"%s\" source address=\"%s\" port port=\"%s\" protocol=\"tcp\" drop", fam, norm, p)
-			if exec.Command("firewall-cmd", "--query-rich-rule="+rule).Run() == nil {
-				continue
-			}
-			if err := exec.Command("firewall-cmd", "--add-rich-rule="+rule).Run(); err != nil {
-				for _, prior := range added {
-					_ = exec.Command("firewall-cmd", "--remove-rich-rule="+prior).Run()
-				}
-				return err
-			}
-			added = append(added, rule)
-		}
-		return nil
-	default:
-		return nil
-	}
-}
-
-func (m *Manager) applySSHBlockLocked(norm string, sshPort int) error {
-	portStr := strconv.Itoa(sshPort)
-	switch m.backend {
-	case "ipset":
-		return exec.Command("ipset", "add", "trace_ssh_drop", norm, "-exist").Run()
-	case "nftables":
-		return exec.Command("nft", "add", "element", "inet", "trace_filter", "trace_ssh_drop", "{ "+norm+" }").Run()
-	case "iptables":
-		if exec.Command("iptables", "-C", "TRACE_SSH_DROP", "-s", norm, "-j", "DROP").Run() != nil {
-			return exec.Command("iptables", "-A", "TRACE_SSH_DROP", "-s", norm, "-j", "DROP").Run()
-		}
-	case "ufw":
-		return exec.Command("ufw", "insert", "1", "deny", "proto", "tcp", "from", norm, "to", "any", "port", portStr).Run()
-	case "firewalld":
-		rule := fmt.Sprintf("rule family=\"ipv4\" source address=\"%s\" port port=\"%s\" protocol=\"tcp\" drop", norm, portStr)
-		return exec.Command("firewall-cmd", "--add-rich-rule="+rule).Run()
-	}
-	return nil
-}
-
-func (m *Manager) removeKernelBlock(norm string, sshPort int) error {
-	v6 := isIPv6Target(norm)
-	switch m.backend {
-	case "ipset":
-		setName := "trace_drop"
-		if v6 {
-			setName = "trace_drop6"
-		}
-		_ = exec.Command("ipset", "del", setName, norm, "-exist").Run()
-		if !v6 {
-			_ = exec.Command("ipset", "del", "trace_ssh_drop", norm, "-exist").Run()
-		}
-		return nil
-	case "nftables":
-		setName := "trace_drop"
-		if v6 {
-			setName = "trace_drop6"
-		}
-		_ = exec.Command("nft", "delete", "element", "inet", "trace_filter", setName, "{ "+norm+" }").Run()
-		if !v6 {
-			_ = exec.Command("nft", "delete", "element", "inet", "trace_filter", "trace_ssh_drop", "{ "+norm+" }").Run()
-		}
-		return nil
-	case "iptables":
-		bin := "iptables"
-		if v6 {
-			bin = "ip6tables"
-		}
-		_ = exec.Command(bin, "-D", "TRACE_WEB_DROP", "-s", norm, "-j", "DROP").Run()
-		_ = exec.Command(bin, "-D", "TRACE_DROP", "-s", norm, "-j", "DROP").Run()
-		if !v6 {
-			_ = exec.Command("iptables", "-D", "TRACE_SSH_DROP", "-s", norm, "-j", "DROP").Run()
-		}
-		return nil
-	case "ufw":
-		_ = exec.Command("ufw", "delete", "deny", "proto", "tcp", "from", norm, "to", "any", "port", "80,443").Run()
-		if sshPort > 0 {
-			_ = exec.Command("ufw", "delete", "deny", "proto", "tcp", "from", norm, "to", "any", "port", strconv.Itoa(sshPort)).Run()
-		}
-		return nil
-	case "firewalld":
-		fam := "ipv4"
-		if v6 {
-			fam = "ipv6"
-		}
-		ports := []string{"80", "443"}
-		if sshPort > 0 {
-			ports = append(ports, strconv.Itoa(sshPort))
-		}
-		for _, p := range ports {
-			rule := fmt.Sprintf("rule family=\"%s\" source address=\"%s\" port port=\"%s\" protocol=\"tcp\" drop", fam, norm, p)
-			_ = exec.Command("firewall-cmd", "--remove-rich-rule="+rule).Run()
-		}
-		return nil
-	default:
-		return nil
-	}
-}
-
 // CleanupAll cleanly removes only Trace's dedicated chains/sets during panel uninstall or emergency reset.
-func (m *Manager) CleanupAll() {
+func (m *Manager) CleanupAll() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.store != nil {
+		blocks, err := m.store.ListBlockedIPs()
+		if err != nil {
+			return err
+		}
+		for _, block := range blocks {
+			if err := m.removeTrackedBlock(block); err != nil {
+				return fmt.Errorf("无法核对释放 %s: %w", block.IP, err)
+			}
+			if err := m.store.CloseBanHistory(block.IP, "invalidated", "已清理 Trace 防火墙规则"); err != nil {
+				return err
+			}
+		}
+	}
 	switch m.backend {
 	case "ipset":
 		for _, p := range []string{"80,443", strconv.Itoa(m.sshJailPort)} {
@@ -751,18 +601,12 @@ func (m *Manager) CleanupAll() {
 		_ = exec.Command("ip6tables", "-D", "INPUT", "-p", "tcp", "-m", "multiport", "--dports", "80,443", "-j", "TRACE_WEB_DROP").Run()
 		_ = exec.Command("ip6tables", "-F", "TRACE_WEB_DROP").Run()
 		_ = exec.Command("ip6tables", "-X", "TRACE_WEB_DROP").Run()
-	case "ufw", "firewalld":
-		if m.store != nil {
-			if list, err := m.store.ListBlockedIPs(); err == nil {
-				for _, it := range list {
-					_ = m.removeKernelBlock(it.IP, m.sshJailPort)
-				}
-			}
-		}
+
 	}
 	if m.store != nil {
-		_ = baota.ApplyWebServerBlocklist(m.store.DataDir(), false, nil)
+		return baota.ApplyWebServerBlocklist(m.store.DataDir(), false, nil)
 	}
+	return nil
 }
 
 // CleanupHostRules cleans an stopped installation without reapplying saved bans.
@@ -780,8 +624,7 @@ func CleanupHostRules(store *storage.Engine) error {
 			}
 		}
 	}
-	m.CleanupAll()
-	return nil
+	return m.CleanupAll()
 }
 
 func (m *Manager) reaperLoop() {
@@ -799,7 +642,9 @@ func (m *Manager) reaperLoop() {
 			now := time.Now().Unix()
 			for _, item := range list {
 				if item.ExpiresAt > 0 && item.ExpiresAt <= now {
-					_ = m.UnblockIPWithReason(item.IP, "expired", "到期自动解封")
+					if err := m.UnblockIPWithReason(item.IP, "expired", "到期自动解封"); err != nil {
+						log.Printf("[firewall] 到期规则 %s 解封未得到确认: %v", item.IP, err)
+					}
 				}
 			}
 		}

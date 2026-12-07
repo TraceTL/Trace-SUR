@@ -1,0 +1,36 @@
+name: Linux firewall verification
+
+on:
+  push:
+    paths:
+      - 'internal/firewall/**'
+      - 'internal/security/**'
+      - '.github/workflows/firewall-test.yml'
+  pull_request:
+    paths:
+      - 'internal/firewall/**'
+      - 'internal/security/**'
+      - '.github/workflows/firewall-test.yml'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  packet-path:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: sudo apt-get update && sudo apt-get install -y iproute2 iptables nftables
+      - name: Verify selected source is dropped on Web and SSH ports in an isolated namespace
+        run: |
+          go test -c ./internal/firewall -o "$RUNNER_TEMP/trace-firewall.test"
+          sudo unshare --net env TRACE_TEST_NETNS=1 "$RUNNER_TEMP/trace-firewall.test" -test.run '^TestKernelDropPacketsInNetworkNamespace$' -test.v
+      - name: Verify the HTTP WAF rejects before forwarding in an isolated namespace
+        run: |
+          go test -c ./internal/security -o "$RUNNER_TEMP/trace-security.test"
+          sudo unshare --net sh -ec 'ip link set lo up; TRACE_TEST_INLINE_HTTP=1 "$1" -test.run "^TestInlineWAF" -test.v' trace-test "$RUNNER_TEMP/trace-security.test"

@@ -229,9 +229,9 @@ func (e *Engine) RecordSecurityEvent(ev model.SecurityEvent) error {
 	var existingID int64
 	err := e.statsDB.QueryRow(`
 		SELECT id FROM security_events
-		WHERE source_ip = ? AND category = ? AND site_id = ? AND ts >= ?
+		WHERE source_ip = ? AND category = ? AND site_id = ? AND request_blocked = ? AND ts >= ?
 		ORDER BY id DESC LIMIT 1`,
-		ev.SourceIP, ev.Category, ev.SiteID, windowStart,
+		ev.SourceIP, ev.Category, ev.SiteID, ev.RequestBlocked, windowStart,
 	).Scan(&existingID)
 
 	if err == nil && existingID > 0 {
@@ -250,12 +250,12 @@ func (e *Engine) RecordSecurityEvent(ev model.SecurityEvent) error {
 			ts, node_id, site_id, site_name, category, severity, attack_label,
 			rule_id, anomaly_score, score_breakdown,
 			source_ip, country, province, city, isp, method, target_uri, user_agent,
-			payload_snippet, auto_banned, hit_count
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			payload_snippet, auto_banned, request_blocked, hit_count
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		ev.Timestamp, ev.NodeID, ev.SiteID, ev.SiteName, ev.Category, ev.Severity, ev.AttackLabel,
 		ev.RuleID, ev.AnomalyScore, ev.ScoreBreakdown,
 		ev.SourceIP, ev.Country, ev.Province, ev.City, ev.ISP, ev.Method, ev.TargetURI, ev.UserAgent,
-		ev.PayloadSnippet, autoBanInt, ev.HitCount,
+		ev.PayloadSnippet, autoBanInt, ev.RequestBlocked, ev.HitCount,
 	)
 	return err
 }
@@ -307,7 +307,9 @@ func (e *Engine) ListSecurityEventsFiltered(siteID, category, severity, searchIP
 	case "banned":
 		conds = append(conds, "auto_banned = 1")
 	case "alert_only":
-		conds = append(conds, "auto_banned = 0")
+		conds = append(conds, "auto_banned = 0 AND request_blocked = 0")
+	case "request_blocked":
+		conds = append(conds, "request_blocked = 1")
 	}
 
 	where := "1=1"
@@ -324,7 +326,7 @@ func (e *Engine) ListSecurityEventsFiltered(siteID, category, severity, searchIP
 		SELECT id, ts, node_id, site_id, site_name, category, severity, attack_label,
 		       rule_id, anomaly_score, score_breakdown,
 		       source_ip, country, province, city, isp, method, target_uri, user_agent,
-		       payload_snippet, auto_banned, hit_count
+		       payload_snippet, auto_banned, request_blocked, hit_count
 		FROM security_events WHERE %s ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?`, where), qArgs...)
 	if err != nil {
 		return []model.SecurityEvent{}, 0, err
@@ -340,7 +342,7 @@ func (e *Engine) ListSecurityEventsFiltered(siteID, category, severity, searchIP
 			&ev.Category, &ev.Severity, &ev.AttackLabel,
 			&ev.RuleID, &ev.AnomalyScore, &ev.ScoreBreakdown,
 			&ev.SourceIP, &ev.Country, &ev.Province, &ev.City, &ev.ISP,
-			&ev.Method, &ev.TargetURI, &ev.UserAgent, &ev.PayloadSnippet, &banned, &ev.HitCount,
+			&ev.Method, &ev.TargetURI, &ev.UserAgent, &ev.PayloadSnippet, &banned, &ev.RequestBlocked, &ev.HitCount,
 		) == nil {
 			ev.AutoBanned = banned == 1
 			out = append(out, ev)
@@ -360,13 +362,13 @@ func (e *Engine) GetSecurityEventForensics(eventID int64) (map[string]any, error
 		SELECT id, ts, node_id, site_id, site_name, category, severity, attack_label,
 		       rule_id, anomaly_score, score_breakdown,
 		       source_ip, country, province, city, isp, method, target_uri, user_agent,
-		       payload_snippet, auto_banned, hit_count
+		       payload_snippet, auto_banned, request_blocked, hit_count
 		FROM security_events WHERE id = ?`, eventID).Scan(
 		&ev.ID, &ev.Timestamp, &ev.NodeID, &ev.SiteID, &ev.SiteName,
 		&ev.Category, &ev.Severity, &ev.AttackLabel,
 		&ev.RuleID, &ev.AnomalyScore, &ev.ScoreBreakdown,
 		&ev.SourceIP, &ev.Country, &ev.Province, &ev.City, &ev.ISP,
-		&ev.Method, &ev.TargetURI, &ev.UserAgent, &ev.PayloadSnippet, &banned, &ev.HitCount,
+		&ev.Method, &ev.TargetURI, &ev.UserAgent, &ev.PayloadSnippet, &banned, &ev.RequestBlocked, &ev.HitCount,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("未找到该安全事件记录")
@@ -390,14 +392,11 @@ func (e *Engine) GetSecurityEventForensics(eventID int64) (map[string]any, error
 		_ = e.statsDB.QueryRow(`SELECT id FROM whitelist_entries WHERE w_type='uri' AND val=?`, cleanPath).Scan(&uriWlID)
 	}
 
-	blockedSet := e.GetBlockedIPSet()
-
 	return map[string]any{
 		"event":           ev,
 		"related_logs":    relatedLogs,
 		"ip_whitelisted":  wlID != "",
 		"uri_whitelisted": uriWlID != "",
-		"is_blocked_now":  blockedSet[ev.SourceIP],
 	}, nil
 }
 
@@ -784,58 +783,62 @@ func (e *Engine) ListAdminAuditLogs(limit int) []model.AdminAuditEntry {
 // NextSSHBanStrike increments an attacker's SSH strike counter and returns progressive ban duration:
 // Strike 1 -> 15m (900s), Strike 2 -> 2h (7200s), Strike 3 -> 24h (86400s), Strike 4+ -> 7d (604800s).
 func (e *Engine) NextSSHBanStrike(ip string) (int, int64) {
-	now := time.Now().Unix()
+	strikes, duration, err := e.PreviewSSHBanStrike(ip)
+	if err != nil {
+		return 1, 15 * 60
+	}
+	_ = saveSSHStrike(e.statsDB, ip, strikes, time.Now().Unix())
+	return strikes, duration
+}
+
+func (e *Engine) PreviewSSHBanStrike(ip string) (int, int64, error) {
+	return e.previewBanStrike(ip, `SELECT strikes, last_ts FROM ssh_offense_history WHERE ip = ?`)
+}
+
+func (e *Engine) previewBanStrike(ip, query string) (int, int64, error) {
 	var strikes int
 	var lastTS int64
-	_ = e.statsDB.QueryRow(`SELECT strikes, last_ts FROM ssh_offense_history WHERE ip = ?`, ip).Scan(&strikes, &lastTS)
-
-	if now-lastTS > 7*86400 {
+	if err := e.statsDB.QueryRow(query, ip).Scan(&strikes, &lastTS); err != nil && err != sql.ErrNoRows {
+		return 0, 0, err
+	}
+	if time.Now().Unix()-lastTS > 7*86400 {
 		strikes = 0
 	}
 	strikes++
-	_, _ = e.statsDB.Exec(
-		`INSERT INTO ssh_offense_history (ip, strikes, last_ts) VALUES (?,?,?) ON CONFLICT(ip) DO UPDATE SET strikes=excluded.strikes, last_ts=excluded.last_ts`,
-		ip, strikes, now,
-	)
-
 	switch strikes {
 	case 1:
-		return strikes, 15 * 60
+		return strikes, 15 * 60, nil
 	case 2:
-		return strikes, 2 * 3600
+		return strikes, 2 * 3600, nil
 	case 3:
-		return strikes, 24 * 3600
+		return strikes, 24 * 3600, nil
 	default:
-		return strikes, 7 * 86400
+		return strikes, 7 * 86400, nil
 	}
+}
+
+func saveSSHStrike(db sqlExecutor, ip string, strikes int, now int64) error {
+	_, err := db.Exec(`INSERT INTO ssh_offense_history (ip, strikes, last_ts) VALUES (?,?,?) ON CONFLICT(ip) DO UPDATE SET strikes=excluded.strikes, last_ts=excluded.last_ts`, ip, strikes, now)
+	return err
 }
 
 // NextAutoBanStrike computes the unified 4-stage progressive auto-ban ladder (15m -> 2h -> 24h -> 7d, never permanent).
 func (e *Engine) NextAutoBanStrike(ip string) (int, int64) {
-	now := time.Now().Unix()
-	var strikes int
-	var lastTS int64
-	_ = e.statsDB.QueryRow(`SELECT strikes, last_ts FROM ip_offense_history WHERE ip = ?`, ip).Scan(&strikes, &lastTS)
-
-	if now-lastTS > 7*86400 {
-		strikes = 0
+	strikes, duration, err := e.PreviewAutoBanStrike(ip)
+	if err != nil {
+		return 1, 15 * 60
 	}
-	strikes++
-	_, _ = e.statsDB.Exec(
-		`INSERT INTO ip_offense_history (ip, strikes, last_ts) VALUES (?,?,?) ON CONFLICT(ip) DO UPDATE SET strikes=excluded.strikes, last_ts=excluded.last_ts`,
-		ip, strikes, now,
-	)
+	_ = saveWebStrike(e.statsDB, ip, strikes, time.Now().Unix())
+	return strikes, duration
+}
 
-	switch strikes {
-	case 1:
-		return strikes, 15 * 60
-	case 2:
-		return strikes, 2 * 3600
-	case 3:
-		return strikes, 24 * 3600
-	default:
-		return strikes, 7 * 86400
-	}
+func (e *Engine) PreviewAutoBanStrike(ip string) (int, int64, error) {
+	return e.previewBanStrike(ip, `SELECT strikes, last_ts FROM ip_offense_history WHERE ip = ?`)
+}
+
+func saveWebStrike(db sqlExecutor, ip string, strikes int, now int64) error {
+	_, err := db.Exec(`INSERT INTO ip_offense_history (ip, strikes, last_ts) VALUES (?,?,?) ON CONFLICT(ip) DO UPDATE SET strikes=excluded.strikes, last_ts=excluded.last_ts`, ip, strikes, now)
+	return err
 }
 
 // ==================== WebShell Findings, Quarantine Vault & File Whitelist ====================
@@ -1076,6 +1079,15 @@ func (e *Engine) SaveBan(block model.BlockedIP, rec model.BanHistoryRecord) erro
 	if err := saveBlockedIP(tx, block); err != nil {
 		return err
 	}
+	if rec.StrikeCount > 0 {
+		writeStrike := saveWebStrike
+		if block.SiteID == "ssh_jail" {
+			writeStrike = saveSSHStrike
+		}
+		if err := writeStrike(tx, rec.IP, rec.StrikeCount, rec.CreatedAt); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(`
 		UPDATE ban_history SET status = 'replaced', unblocked_at = ?, unblock_note = '已更新封禁'
 		WHERE ip = ? AND status = 'active'`, rec.CreatedAt, rec.IP); err != nil {
@@ -1227,7 +1239,7 @@ func (e *Engine) ExportBanHistoryCSV(w io.Writer, status, sourceType, location, 
 		return err
 	}
 	cw := csv.NewWriter(w)
-	_ = cw.Write([]string{"ID", "封禁IP", "国家", "省份", "城市", "运营商", "来源类型", "封禁原因", "执行驱动", "阶梯次数", "累计封禁次数", "封禁时间", "预计到期", "解封时间", "当前状态", "解封说明"})
+	_ = cw.Write([]string{"ID", "封禁IP", "国家", "省份", "城市", "运营商", "来源类型", "封禁原因", "执行驱动", "阶梯次数", "累计封禁次数", "封禁时间", "预计到期", "解封时间", "历史记录状态", "解封说明"})
 
 	safeCell := func(s string) string {
 		if trimmed := strings.TrimLeft(s, " \t\r\n"); trimmed != "" && strings.ContainsRune("=+-@", rune(trimmed[0])) {
