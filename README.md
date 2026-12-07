@@ -1,8 +1,13 @@
-# Trace 网站监控与安全分析面板 (`v2.5.1` · `TraceTL/Trace-SUR`)
+# Trace 网站监控与安全分析面板 (`v2.5.2` · `TraceTL/Trace-SUR`)
 
 **Trace** 是一款独立、零外部依赖的服务器网站日志实时监控、流量分析与主动安全防御面板。完整适配 **Nginx 与 Apache**，同时兼容 **宝塔面板 (`bt.cn`)** 与 **无宝塔的原生 Linux 环境**（Ubuntu / Debian / CentOS / Rocky / AlmaLinux），内置离线 `ip2region` 归属地库、语义检测引擎、云端规则热同步与服务器文件隔离库。
 
 ---
+
+## v2.5.2 构建修复
+
+- 修复「Linux firewall verification」在全新检出上编译失败，进而跳过发布任务的问题：`//go:embed all:dist` 需要 `assets/dist` 存在，而该目录此前只由前端构建生成。仓库现在跟踪 `assets/dist/.gitkeep`，工作流在编译前也会补建该目录。
+- 功能与 v2.5.1 一致，仅版本号与构建流程调整。
 
 ## v2.5.1 安全修复
 
