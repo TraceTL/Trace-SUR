@@ -1,10 +1,17 @@
-# Trace 网站监控与安全分析面板 (`v2.4.0` · `TraceTL/Trace-SUR`)
+# Trace 网站监控与安全分析面板 (`v2.5.0` · `TraceTL/Trace-SUR`)
 
 **Trace** 是一款独立、零外部依赖的服务器网站日志实时监控、流量分析与主动安全防御面板。完整适配 **Nginx 与 Apache**，同时兼容 **宝塔面板 (`bt.cn`)** 与 **无宝塔的原生 Linux 环境**（Ubuntu / Debian / CentOS / Rocky / AlmaLinux），内置离线 `ip2region` 归属地库、语义检测引擎、云端规则热同步与服务器文件隔离库。
 
 ---
 
-## 核心功能亮点 (`v2.4.0`)
+## v2.5.0 更新
+
+- 支持独立启停站点定时探活。日志和 IP 统计可临时显示默认隐藏的本机与内网记录。
+- 访问日志、IP、URL、来路、假蜘蛛和安全事件支持更多组合筛选。封禁历史记录支持 CSV 导出、Web 重新封禁与转入白名单。
+- 修正宝塔 Apache `SSL.` 占位名称，归并站点后可继续查询旧站点的统计和分片日志。
+- Web 层封禁可在正确配置 CDN 真实 IP 后启用。卸载按账本清理 Trace 配置；隔离库仍有文件时保留数据目录和原路径记录。
+
+## 核心功能亮点
 
 1. **Nginx 与 Apache 全面同等支持 + 无宝塔原生 Linux 适配**
    - 自动识别宝塔站点目录以及原生 Linux 下的 `/etc/nginx/conf.d`、`/etc/apache2/sites-enabled`、`/etc/httpd/conf.d` 等配置，自动解析 Nginx `server {}` 与 Apache `<VirtualHost>` 站点、日志路径及网站根目录。
@@ -63,4 +70,6 @@ trace entrance </路径|off>   # 修改或关闭安全入口路径
 trace domain-off             # 应急解除面板域名访问限制（恢复 IP 访问）
 trace 2fa-off                # 手机遗失时紧急关闭 2FA 双因素认证
 trace cleanup-firewall       # 清空所有 Trace 防火墙规则链（应急恢复）
+trace uninstall              # 卸载程序并保留数据
+trace uninstall --purge-data # 同时清理默认数据目录，隔离库非空时保留数据
 ```

@@ -1,15 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldBan, Plus, Unlock, ShieldCheck } from 'lucide-react';
+import { ShieldBan, Plus, Unlock, ShieldCheck, History } from 'lucide-react';
 import { apiFetch, formatUnixTime } from '../api';
 import { SlidingTabs } from '../components/MotionPrimitives';
 import { WhitelistPanel } from '../components/DefenseRulesAndWhitelist';
+import { BanHistoryPanel } from '../components/BanHistoryPanel';
 
 export const FirewallPage: React.FC<{
   onOpenBlockModal: (ip: string) => void;
   refreshTick: number;
   notify: (m: string, err?: boolean) => void;
 }> = ({ onOpenBlockModal, refreshTick, notify }) => {
-  const [subTab, setSubTab] = useState<'blocks' | 'whitelist'>('blocks');
+  const [subTab, setSubTab] = useState<'blocks' | 'history' | 'whitelist'>('blocks');
   const [backend, setBackend] = useState('detecting');
   const [items, setItems] = useState<any[]>([]);
 
@@ -42,18 +43,18 @@ export const FirewallPage: React.FC<{
         <div className="space-y-1">
           <div className="flex items-center flex-wrap gap-2">
             <ShieldCheck className="w-5 h-5 text-gblue" />
-            <h2 className="text-base font-semibold text-gtext">系统内核防火墙与白名单中心（零 Nginx 侵入）</h2>
+            <h2 className="text-base font-semibold text-gtext">IP 封禁与白名单</h2>
             <span className="px-2.5 py-0.5 rounded-full bg-gblue-tint text-gblue text-xs font-mono font-medium">
               驱动引擎: {backend}
             </span>
           </div>
           <p className="text-xs text-gmuted">
-            封禁条目仅作用于 Web 端口（80 / 443）独立规则集 <code className="font-mono">trace_drop</code>，永不拦截 SSH 或宝塔面板端口，自动豁免 Cloudflare/CDN 边缘节点与白名单 IP。
+            手动封禁作用于 Web 端口（80 / 443）。SSH 防爆破使用独立规则。
           </p>
         </div>
 
         <div className="flex items-center flex-wrap gap-3">
-          <SlidingTabs
+          <SlidingTabs<typeof subTab>
             layoutId="firewall-page-tabs"
             size="xs"
             value={subTab}
@@ -68,6 +69,7 @@ export const FirewallPage: React.FC<{
                   </>
                 ),
               },
+              { key: 'history', label: <><History className="w-3.5 h-3.5" />封禁历史记录</> },
               {
                 key: 'whitelist',
                 label: (
@@ -91,6 +93,8 @@ export const FirewallPage: React.FC<{
 
       {subTab === 'whitelist' ? (
         <WhitelistPanel refreshTick={refreshTick} notify={notify} />
+      ) : subTab === 'history' ? (
+        <BanHistoryPanel refreshTick={refreshTick} notify={notify} onReban={onOpenBlockModal} onChange={load} />
       ) : (
         <div className="g-card overflow-hidden">
           <div className="overflow-x-auto">

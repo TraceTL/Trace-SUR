@@ -113,7 +113,7 @@ func (e *Engine) networkAndSSHLoop() {
 				geo := e.locator.Lookup(topIP)
 				banned := false
 				if sec.AutoMitigate && !sec.EmergencyPauseAllBans {
-					if _, err := e.fw.BlockIP(topIP, fmt.Sprintf("自动防御: SYN Flood 半连接积压 (%d)", synRecv), "host", "", sec.AutoBanDurationSec); err == nil {
+					if _, err := e.fw.BlockIPWithMeta(topIP, fmt.Sprintf("自动防御: SYN Flood 半连接积压 (%d)", synRecv), "host", "", sec.AutoBanDurationSec, "cc_flood", 0); err == nil {
 						banned = true
 					}
 				}
@@ -399,15 +399,17 @@ func (e *Engine) processSSHLogLine(line string, failCounts map[string]int, windo
 	shouldAutoBan := (settings.Security.SSHAutoBan || settings.Security.EnableSSHPortBlock) && !settings.Security.EmergencyPauseAllBans
 	if shouldAutoBan && cnt >= maxFails {
 		dur := settings.Security.AutoBanDurationSec
+		strike := 0
 		strikeNote := ""
 		if settings.Security.SSHTieredBan {
-			strike, tieredDur := e.store.NextSSHBanStrike(ip)
+			var tieredDur int64
+			strike, tieredDur = e.store.NextSSHBanStrike(ip)
 			dur = tieredDur
 			strikeNote = fmt.Sprintf(" (24h第%d次违犯·阶梯封禁%d分钟)", strike, dur/60)
 		}
 		reason := fmt.Sprintf("自动防御: SSH 暴力破解 (%s 失败 %d 次)%s", user, cnt, strikeNote)
 		btEnv := baota.DetectEnv(settings.BaotaCompatMode, 0)
-		if _, bErr := e.fw.BlockSSH(ip, reason, btEnv.SSHPort, dur); bErr == nil {
+		if _, bErr := e.fw.BlockSSHWithStrike(ip, reason, btEnv.SSHPort, dur, strike); bErr == nil {
 			banned = true
 			actionNote = fmt.Sprintf("已由独立 SSH 监狱限时封禁端口 %d%s", btEnv.SSHPort, strikeNote)
 		}

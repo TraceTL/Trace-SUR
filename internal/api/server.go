@@ -34,7 +34,7 @@ import (
 	"trace-panel/internal/updater"
 )
 
-const PanelVersion = "2.4.0"
+const PanelVersion = "2.5.0"
 
 type Server struct {
 	store     *storage.Engine
@@ -280,6 +280,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/security/ssl/scan", s.authRequired(s.handleRunSSLScan))
 	mux.HandleFunc("GET /api/v1/security/uptime", s.authRequired(s.handleGetUptimeStatus))
 	mux.HandleFunc("POST /api/v1/security/uptime/scan", s.authRequired(s.handleRunUptimeScan))
+	mux.HandleFunc("POST /api/v1/security/uptime/toggle", s.authRequired(s.handleToggleUptimeCheck))
 	mux.HandleFunc("GET /api/v1/security/cloud-rules", s.authRequired(s.handleGetCloudRules))
 	mux.HandleFunc("POST /api/v1/security/cloud-rules/sync", s.authRequired(s.handleSyncCloudRules))
 	mux.HandleFunc("POST /api/v1/security/emergency", s.authRequired(s.handleEmergencyToggle))
@@ -298,10 +299,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/baota/emergency-limit", s.authRequired(s.handleBaotaEmergencyLimit))
 	mux.HandleFunc("POST /api/v1/baota/panel-proxy", s.authRequired(s.handleBaotaPanelProxy))
 
-	// Firewall IP Blocker
+	// Firewall IP Blocker & Ban History
 	mux.HandleFunc("GET /api/v1/firewall/blocks", s.authRequired(s.handleListBlocks))
 	mux.HandleFunc("POST /api/v1/firewall/blocks", s.authRequired(s.handleAddBlock))
 	mux.HandleFunc("DELETE /api/v1/firewall/blocks", s.authRequired(s.handleRemoveBlock))
+	mux.HandleFunc("GET /api/v1/firewall/history", s.authRequired(s.handleBanHistory))
+	mux.HandleFunc("GET /api/v1/firewall/history/export.csv", s.authRequired(s.handleExportBanHistoryCSV))
+	mux.HandleFunc("POST /api/v1/firewall/history/to-whitelist", s.authRequired(s.handleBanHistoryToWhitelist))
 
 	// Weekly/Monthly Reports & PDF/Email
 	mux.HandleFunc("GET /api/v1/reports", s.authRequired(s.handleListReports))
@@ -333,8 +337,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		settings := s.store.GetSettings()
 		ent := strings.TrimSpace(settings.SecurityEntrance)
+		clientIP := getRequestClientIP(r)
+
+		if ent != "" && ent != "/" && !strings.HasPrefix(r.URL.Path, "/assets/") {
+			if allowed, waitSec := s.limiter.checkAllowed(clientIP); !allowed {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.Header().Set("Retry-After", strconv.FormatInt(waitSec, 10))
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte("429 Too Many Requests: 请求过于频繁，请稍后再试"))
+				return
+			}
+		}
 
 		if ent != "" && ent != "/" && (r.URL.Path == ent || r.URL.Path == ent+"/") {
+			s.limiter.reset(clientIP)
 			tok := computeEntranceToken(ent, settings.JWTSecret)
 			http.SetCookie(w, &http.Cookie{
 				Name:     "trace_entrance",
@@ -350,6 +366,9 @@ func (s *Server) Handler() http.Handler {
 		}
 
 		if !strings.HasPrefix(r.URL.Path, "/assets/") && !s.hasEntranceAccess(r) {
+			if s.limiter.recordEntranceMiss(clientIP) {
+				s.audit(r, "entrance_scan_locked", clientIP, "检测到安全入口路径高频枚举 (1分钟内>=15次无效路径)，已临时锁定 15 分钟", false)
+			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>404 Not Found</title>
@@ -886,6 +905,7 @@ func (s *Server) handleScanNginxSites(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	s.store.NormalizeLegacySSLSites()
 	s.collector.SyncSites()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"scanned": len(discovered),
@@ -911,7 +931,7 @@ func (s *Server) handleSpiders(w http.ResponseWriter, r *http.Request) {
 	if list == nil {
 		list = []model.SpiderStat{}
 	}
-	fakeIPs := s.store.GetFakeSpiderIPs(nodeID, siteID, startTS, endTS, 50)
+	fakeIPs := s.store.GetFakeSpiderIPsFiltered(nodeID, siteID, startTS, endTS, q.Get("fake_ip"), q.Get("fake_location"), 50)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items":    list,
 		"series":   series,
@@ -924,7 +944,10 @@ func (s *Server) handleReferers(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	startTS, endTS := parseTimeRange(r)
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	items := s.store.GetRefererStats(q.Get("node_id"), q.Get("site_id"), startTS, endTS, limit)
+	items := s.store.GetRefererStatsFiltered(
+		q.Get("node_id"), q.Get("site_id"), startTS, endTS,
+		q.Get("category"), q.Get("search"), limit,
+	)
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
@@ -940,19 +963,29 @@ func (s *Server) handleIPs(w http.ResponseWriter, r *http.Request) {
 	nodeID := q.Get("node_id")
 	siteID := q.Get("site_id")
 	limit, _ := strconv.Atoi(q.Get("limit"))
+	showLocal := q.Get("show_local") == "1" || q.Get("show_local") == "true"
 
-	ips := s.store.GetTopIPs(nodeID, siteID, startTS, endTS, q.Get("sort"), q.Get("search"), limit)
-	provinces := s.store.GetGeoStats(nodeID, siteID, startTS, endTS, "province", 34)
-	countries := s.store.GetGeoStats(nodeID, siteID, startTS, endTS, "country", 20)
-	isps := s.store.GetGeoStats(nodeID, siteID, startTS, endTS, "isp", 12)
+	ips := s.store.GetTopIPsFiltered(nodeID, siteID, startTS, endTS, model.IPQueryFilter{
+		SortBy:    q.Get("sort"),
+		SearchIP:  q.Get("search"),
+		Location:  q.Get("location"),
+		ISP:       q.Get("isp"),
+		Role:      q.Get("role"),
+		ShowLocal: showLocal,
+		Limit:     limit,
+	})
+	provinces := s.store.GetGeoStatsWithLocal(nodeID, siteID, startTS, endTS, "province", 34, showLocal)
+	countries := s.store.GetGeoStatsWithLocal(nodeID, siteID, startTS, endTS, "country", 20, showLocal)
+	isps := s.store.GetGeoStatsWithLocal(nodeID, siteID, startTS, endTS, "isp", 12, showLocal)
 	if ips == nil {
 		ips = []model.IPStat{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"items":     ips,
-		"provinces": provinces,
-		"countries": countries,
-		"isps":      isps,
+		"items":              ips,
+		"provinces":          provinces,
+		"countries":          countries,
+		"isps":               isps,
+		"hide_local_default": s.store.GetSettings().GlobalFilter.IsHideLocalTraffic(),
 	})
 }
 
@@ -960,7 +993,10 @@ func (s *Server) handleURIs(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	startTS, endTS := parseTimeRange(r)
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	items := s.store.GetTopURIs(q.Get("node_id"), q.Get("site_id"), startTS, endTS, q.Get("sort"), q.Get("search"), limit)
+	items := s.store.GetTopURIsFiltered(
+		q.Get("node_id"), q.Get("site_id"), startTS, endTS,
+		q.Get("sort"), q.Get("search"), q.Get("filter"), limit,
+	)
 	if items == nil {
 		items = []model.URIStat{}
 	}
@@ -994,6 +1030,8 @@ func parseLogQueryFromRequest(r *http.Request) model.LogQueryFilter {
 		Referer:      strings.TrimSpace(q.Get("referer")),
 		MinLatencyMs: minLat,
 		OnlyPostBody: q.Get("only_post") == "true",
+		Location:     strings.TrimSpace(q.Get("location")),
+		ShowLocal:    q.Get("show_local") == "1" || q.Get("show_local") == "true",
 		Page:         page,
 		PageSize:     pageSize,
 	}
@@ -1110,8 +1148,9 @@ func (s *Server) handleSecurityEvents(w http.ResponseWriter, r *http.Request) {
 	startTS, endTS := parseTimeRange(r)
 	page, _ := strconv.Atoi(q.Get("page"))
 	pageSize, _ := strconv.Atoi(q.Get("page_size"))
-	items, total, err := s.store.ListSecurityEvents(
-		q.Get("site_id"), q.Get("category"), q.Get("severity"), strings.TrimSpace(q.Get("ip")),
+	items, total, err := s.store.ListSecurityEventsFiltered(
+		q.Get("site_id"), q.Get("category"), q.Get("severity"),
+		strings.TrimSpace(q.Get("ip")), strings.TrimSpace(q.Get("location")), strings.TrimSpace(q.Get("ban_status")),
 		startTS, endTS, page, pageSize,
 	)
 	if err != nil {
@@ -1150,7 +1189,7 @@ func (s *Server) handleListWhitelist(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAddWhitelist(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
 	var req struct {
-		Type   string `json:"type"`   // "ip" | "uri"
+		Type   string `json:"type"` // "ip" | "uri"
 		Value  string `json:"value"`
 		Remark string `json:"remark"`
 		Source string `json:"source"`
@@ -1164,14 +1203,26 @@ func (s *Server) handleAddWhitelist(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// If whitelisting an IP that was previously banned, automatically unban it from kernel firewall!
-	if entry.Type == "ip" && s.fw != nil {
-		_ = s.fw.UnblockIP(entry.Value)
+	// If whitelisting an IP that was previously banned, automatically unban it from kernel firewall & reset offense strikes!
+	if entry.Type == "ip" {
+		if err := s.applyWhitelistUnblock(entry.Value); err != nil {
+			writeError(w, http.StatusInternalServerError, "已保存白名单，解封或清零失败："+err.Error())
+			return
+		}
 	}
 	if s.sec != nil {
 		s.sec.ReloadRulesAndWhitelist()
 	}
 	writeJSON(w, http.StatusOK, entry)
+}
+
+func (s *Server) applyWhitelistUnblock(ip string) error {
+	if s.fw != nil {
+		if err := s.fw.UnblockIPWithReason(ip, "whitelist_unblock", "加入全局白名单自动解封"); err != nil {
+			return err
+		}
+	}
+	return s.store.ResetIPOffenseHistory(ip)
 }
 
 func (s *Server) handleRemoveWhitelist(w http.ResponseWriter, r *http.Request) {
@@ -1621,7 +1672,10 @@ func (s *Server) handleGetUptimeStatus(w http.ResponseWriter, _ *http.Request) {
 	if items == nil {
 		items = []model.SiteHealthStatus{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":   items,
+		"enabled": s.store.GetSettings().Security.EnableUptimeCheck,
+	})
 }
 
 func (s *Server) handleRunUptimeScan(w http.ResponseWriter, _ *http.Request) {
@@ -1632,7 +1686,31 @@ func (s *Server) handleRunUptimeScan(w http.ResponseWriter, _ *http.Request) {
 	if items == nil {
 		items = []model.SiteHealthStatus{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":   items,
+		"enabled": s.store.GetSettings().Security.EnableUptimeCheck,
+	})
+}
+
+func (s *Server) handleToggleUptimeCheck(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		EnableUptimeCheck *bool `json:"enable_uptime_check"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.EnableUptimeCheck == nil {
+		writeError(w, http.StatusBadRequest, "参数格式错误")
+		return
+	}
+	cur := s.store.GetSettings()
+	cur.Security.EnableUptimeCheck = *req.EnableUptimeCheck
+	if err := s.store.SaveSettings(cur); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "uptime_check_toggle", "uptime_monitor", fmt.Sprintf("主动站点可用性探活巡检开关: %v", *req.EnableUptimeCheck), true)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"enabled": cur.Security.EnableUptimeCheck,
+	})
 }
 
 func (s *Server) handleListBlocks(w http.ResponseWriter, _ *http.Request) {
@@ -1678,6 +1756,62 @@ func (s *Server) handleRemoveBlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleBanHistory(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, _ := strconv.Atoi(q.Get("page"))
+	pageSize, _ := strconv.Atoi(q.Get("page_size"))
+	items, total, err := s.store.QueryBanHistory(
+		q.Get("status"), q.Get("source_type"), q.Get("location"), q.Get("search"),
+		page, pageSize,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": items,
+		"total": total,
+	})
+}
+
+func (s *Server) handleExportBanHistoryCSV(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	filename := "trace_ban_history_" + time.Now().Format("20060102_150405") + ".csv"
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	_ = s.store.ExportBanHistoryCSV(w, q.Get("status"), q.Get("source_type"), q.Get("location"), q.Get("search"))
+}
+
+func (s *Server) handleBanHistoryToWhitelist(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IP     string `json:"ip"`
+		Remark string `json:"remark"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.IP) == "" {
+		writeError(w, http.StatusBadRequest, "请提供要转入白名单的 IP 地址")
+		return
+	}
+	ip := strings.TrimSpace(req.IP)
+	remark := strings.TrimSpace(req.Remark)
+	if remark == "" {
+		remark = "从封禁历史转入白名单并清零前科"
+	}
+	entry, err := s.store.AddWhitelistEntry("ip", ip, remark, "manual")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if s.sec != nil {
+		s.sec.ReloadRulesAndWhitelist()
+	}
+	if err := s.applyWhitelistUnblock(entry.Value); err != nil {
+		writeError(w, http.StatusInternalServerError, "已保存白名单，解封或清零失败："+err.Error())
+		return
+	}
+	s.audit(r, "ban_history_to_whitelist", ip, "从封禁历史转入全局白名单并清零阶梯前科", true)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "entry": entry})
 }
 
 func (s *Server) handleListReports(w http.ResponseWriter, r *http.Request) {
@@ -1774,16 +1908,34 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cur := s.store.GetSettings()
+	prevCDNBlocks := strings.Join(cur.CustomCDNBlocks, ",")
+	prevWebBlock := cur.Security.EnableWebServerBlock
 	cur.BrandName = "Trace"
 	cur.BaotaCompatMode = incoming.BaotaCompatMode
 	cur.BindLocalOnly = incoming.BindLocalOnly
 	cur.PanelDomain = sanitizeDomainInput(incoming.PanelDomain)
 	cur.BlockDirectIP = incoming.BlockDirectIP && cur.PanelDomain != ""
+	for i, raw := range incoming.CustomCDNBlocks {
+		value := strings.TrimSpace(raw)
+		if _, prefix, err := net.ParseCIDR(value); err == nil {
+			incoming.CustomCDNBlocks[i] = prefix.String()
+		} else if ip := net.ParseIP(value); ip != nil {
+			if ip.To4() != nil {
+				incoming.CustomCDNBlocks[i] = ip.String() + "/32"
+			} else {
+				incoming.CustomCDNBlocks[i] = ip.String() + "/128"
+			}
+		} else {
+			writeError(w, http.StatusBadRequest, "自定义 CDN 地址必须是有效 IP 或 CIDR")
+			return
+		}
+	}
 	cur.CustomCDNBlocks = incoming.CustomCDNBlocks
 	cur.GlobalFilter = incoming.GlobalFilter
 	cur.WhitelistIPs = incoming.WhitelistIPs
 	cur.TrustedCDN = incoming.TrustedCDN
 	cur.SMTP = incoming.SMTP
+	incoming.Security.EnableUptimeCheck = cur.Security.EnableUptimeCheck
 	cur.Security = incoming.Security
 	cur.Webhook = incoming.Webhook
 	// Security Hardening: lock Update.Repo to official repo; only allow Token & Proxy from Web UI
@@ -1837,8 +1989,23 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if s.sec != nil {
 		s.sec.ReloadRulesAndWhitelist()
 	}
+	var warnings []string
+	// Auto-refresh active 00_trace_cdn_realip.conf whenever CustomCDNBlocks change
+	if strings.Join(cur.CustomCDNBlocks, ",") != prevCDNBlocks {
+		if cur.BaotaCDNRealIPEnabled || baota.DetectEnv(cur.BaotaCompatMode, 0).CDNRealIPActive {
+			if err := baota.ApplyBaotaCDNRealIP(true, cur.CustomCDNBlocks); err != nil {
+				warnings = append(warnings, "CDN 真实 IP 配置同步失败："+err.Error())
+			}
+		}
+	}
+	// Sync Web-layer 403 blocklist when CDN Web-block toggle changes
+	if cur.Security.EnableWebServerBlock != prevWebBlock && s.fw != nil {
+		if err := s.fw.SyncWebServerBlocklist(); err != nil {
+			warnings = append(warnings, "Web 层封禁同步失败："+err.Error())
+		}
+	}
 	s.audit(r, "settings_updated", "global_settings", "管理员更新了面板全局运行与防御策略", true)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": cur})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": cur, "warnings": warnings})
 }
 
 func (s *Server) handleTestSMTP(w http.ResponseWriter, r *http.Request) {

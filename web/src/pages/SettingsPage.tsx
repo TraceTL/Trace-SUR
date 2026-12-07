@@ -461,11 +461,15 @@ export const SettingsPage: React.FC<{
       execute: async () => {
         setSaving(true);
         try {
-          await apiFetch('/api/v1/settings', {
+          const result = await apiFetch<{ warnings?: string[] }>('/api/v1/settings', {
             method: 'PUT',
             body: JSON.stringify(updated),
           });
-          notify('全局设置已确认保存并热加载生效');
+          if (result.warnings?.length) {
+            notify(`设置已保存。${result.warnings.join('。')}`, true);
+          } else {
+            notify('全局设置已保存');
+          }
           setPendingConfirm(null);
           loadAll();
           onSettingsUpdated();
@@ -889,7 +893,7 @@ export const SettingsPage: React.FC<{
       diffs: [
         {
           label: 'Trace 核心二进制版本',
-          before: updInfo?.current_version || sysInfo?.version || '2.4.0',
+          before: updInfo?.current_version || sysInfo?.version || '2.5.0',
           after: updInfo?.latest_version || '最新发行版',
         },
       ],
@@ -957,7 +961,7 @@ export const SettingsPage: React.FC<{
   return (
     <div className="space-y-5">
       <div className="overflow-x-auto pb-1">
-        <SlidingTabs
+        <SlidingTabs<typeof tab>
           layoutId="settings-sub-tabs"
           value={tab}
           onChange={setTab}
@@ -1151,6 +1155,12 @@ export const SettingsPage: React.FC<{
                 <span>统计搜索引擎蜘蛛与机器访问</span>
               </label>
 
+              <label className="inline-flex min-h-11 items-center gap-2 font-medium">
+                <input type="checkbox" checked={gf.hide_local_traffic !== false}
+                  onChange={(e) => setSettings({ ...settings, global_filter: { ...gf, hide_local_traffic: e.target.checked } })} />
+                <span>默认隐藏本机、内网与探活流量</span>
+              </label>
+
               <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
                 <input
                   type="checkbox"
@@ -1282,6 +1292,18 @@ export const SettingsPage: React.FC<{
             </div>
 
             {/* Core Toggles */}
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="flex min-h-11 items-start gap-2 rounded-lg border border-gborder p-3 text-xs">
+                <input type="checkbox" checked={sec.enable_login_brute_detect !== false}
+                  onChange={(e) => setSettings({ ...settings, security: { ...sec, enable_login_brute_detect: e.target.checked } })} />
+                <span><strong className="block text-gtext">检测网站登录爆破与目录扫描</strong>识别持续认证失败和集中出现的 403 / 404 请求。</span>
+              </label>
+              <label className="flex min-h-11 items-start gap-2 rounded-lg border border-gborder p-3 text-xs">
+                <input type="checkbox" checked={!!sec.enable_web_server_block}
+                  onChange={(e) => setSettings({ ...settings, security: { ...sec, enable_web_server_block: e.target.checked } })} />
+                <span><strong className="block text-gtext">Web 层真实 IP 封禁</strong>将活跃 Web 封禁同步至 Nginx / Apache，需先正确配置 CDN 真实 IP 透传。</span>
+              </label>
+            </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <label className="flex items-start gap-2.5 p-3 rounded-xl border border-gdivider bg-gblue-tint/30 cursor-pointer">
                 <input
@@ -2719,7 +2741,7 @@ export const SettingsPage: React.FC<{
                       GitHub 仓库一键在线平滑更新 ({upd.repo || 'TraceTL/Trace-SUR'})
                     </h3>
                   </div>
-                  <span className="text-[11px] font-mono text-gmuted">当前 v{sysInfo?.version || '2.4.0'}</span>
+                  <span className="text-[11px] font-mono text-gmuted">当前 v{sysInfo?.version || '2.5.0'}</span>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   <div>

@@ -588,7 +588,7 @@ export const WhitelistPanel: React.FC<{
               无论从单个攻击详情页一键加白，还是在此处手动录入，均支持随时查看审计来源并一键取消白名单。
             </p>
           </div>
-          <SlidingTabs
+          <SlidingTabs<typeof filterType>
             layoutId="whitelist-type-tabs"
             size="xs"
             value={filterType}

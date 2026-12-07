@@ -23,6 +23,8 @@ export const SSLGuardPage: React.FC<{
 }> = ({ timeRange, refreshTick, onBlockIP, onInspectEvent, notify }) => {
   const [certs, setCerts] = useState<any[]>([]);
   const [uptimeList, setUptimeList] = useState<any[]>([]);
+  const [uptimeEnabled, setUptimeEnabled] = useState<boolean | null>(null);
+  const [savingUptime, setSavingUptime] = useState(false);
   const [sshSource, setSshSource] = useState<string>('');
   const [scanningSSL, setScanningSSL] = useState(false);
   const [scanningUptime, setScanningUptime] = useState(false);
@@ -40,8 +42,11 @@ export const SSLGuardPage: React.FC<{
       .then((res) => setCerts(res.items || []))
       .catch(() => {});
 
-    apiFetch<{ items: any[] }>('/api/v1/security/uptime')
-      .then((res) => setUptimeList(res.items || []))
+    apiFetch<{ items: any[]; enabled: boolean }>('/api/v1/security/uptime')
+      .then((res) => {
+        setUptimeList(res.items || []);
+        setUptimeEnabled(res.enabled);
+      })
       .catch(() => {});
 
     apiFetch('/api/v1/system/status')
@@ -114,6 +119,22 @@ export const SSLGuardPage: React.FC<{
     }
   };
 
+  const toggleUptime = async (enabled: boolean) => {
+    setSavingUptime(true);
+    try {
+      const res = await apiFetch<{ enabled: boolean }>('/api/v1/security/uptime/toggle', {
+        method: 'POST',
+        body: JSON.stringify({ enable_uptime_check: enabled }),
+      });
+      setUptimeEnabled(res.enabled);
+      notify(res.enabled ? '定时探活已开启' : '定时探活已暂停');
+    } catch (e: any) {
+      notify(e.message, true);
+    } finally {
+      setSavingUptime(false);
+    }
+  };
+
   const badgeByLevel = (lvl: string) => {
     if (lvl === 'healthy') return { cls: 'bg-ggreen-tint text-ggreen', text: '证书健康' };
     if (lvl === 'warning') return { cls: 'bg-gyellow-tint text-[#B06000]', text: '即将到期' };
@@ -135,10 +156,17 @@ export const SSLGuardPage: React.FC<{
               每 3 分钟自动对站点发起 HTTP/HTTPS 拨测，检测宕机、响应耗时及页面违规词篡改
             </p>
           </div>
+          <div className="flex flex-wrap items-center gap-3">
+          <label className="inline-flex min-h-11 items-center gap-2 text-xs font-medium">
+            <input type="checkbox" checked={uptimeEnabled === true} disabled={savingUptime || uptimeEnabled === null}
+              onChange={(e) => toggleUptime(e.target.checked)} />
+            定时探活与暗链扫描
+          </label>
           <button onClick={handleRescanUptime} disabled={scanningUptime} className="g-btn-primary !text-xs">
             <RefreshCw className={`w-4 h-4 ${scanningUptime ? 'animate-spin' : ''}`} />
             {scanningUptime ? '正在拨测扫描...' : '立即全站探活与暗链扫描'}
           </button>
+          </div>
         </div>
 
         <div className="overflow-x-auto">

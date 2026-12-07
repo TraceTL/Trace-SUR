@@ -3,6 +3,7 @@ package storage
 import (
 	"crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -16,19 +17,30 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 
+	"trace-panel/internal/enricher"
 	"trace-panel/internal/model"
 )
 
+func init() {
+	sqlite.MustRegisterScalarFunction("trace_is_local_ip", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		ip, _ := args[0].(string)
+		if enricher.IsLocalOrSelfTraffic(ip, "") {
+			return int64(1), nil
+		}
+		return int64(0), nil
+	})
+}
+
 type Engine struct {
-	dataDir  string
-	logsDir  string
-	statsDB  *sql.DB
-	shardMu  sync.Mutex
-	shards   map[string]*sql.DB
-	zstdEnc  *zstd.Encoder
-	zstdDec  *zstd.Decoder
+	dataDir string
+	logsDir string
+	statsDB *sql.DB
+	shardMu sync.Mutex
+	shards  map[string]*sql.DB
+	zstdEnc *zstd.Encoder
+	zstdDec *zstd.Decoder
 
 	cfgMu    sync.RWMutex
 	settings model.PanelSettings
@@ -95,7 +107,7 @@ func NewEngine(dataDir string) (*Engine, error) {
 	_ = os.Chmod(logsDir, 0700)
 
 	statsPath := filepath.Join(dataDir, "stats.db")
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(8000)&_pragma=cache_size(-32000)", filepath.ToSlash(statsPath))
+	dsn := sqliteDSN(statsPath, 32000)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -129,11 +141,133 @@ func NewEngine(dataDir string) (*Engine, error) {
 	if err := e.loadOrInitSettings(); err != nil {
 		return nil, err
 	}
+	e.NormalizeLegacySSLSites()
 
 	e.wg.Add(1)
 	go e.ingestWorker()
 
 	return e, nil
+}
+
+func sqliteDSN(path string, cacheKB int) string {
+	path = filepath.ToSlash(path)
+	if filepath.VolumeName(path) != "" && !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	uri := url.URL{Scheme: "file", Path: path}
+	return fmt.Sprintf("%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(8000)&_pragma=cache_size(-%d)", uri.String(), cacheKB)
+}
+
+// NormalizeLegacySSLSites strips Baota Apache's internal "SSL." prefix from existing site records
+// and seamlessly merges duplicate SSL.xxx.com + xxx.com rows without losing historical metrics.
+func (e *Engine) NormalizeLegacySSLSites() {
+	sites, err := e.ListSites()
+	if err != nil || len(sites) == 0 {
+		return
+	}
+	stripSSL := func(d string) (string, bool) {
+		d = strings.TrimSpace(d)
+		if strings.HasPrefix(d, "SSL.") && strings.Contains(d[4:], ".") {
+			return d[4:], true
+		}
+		return d, false
+	}
+
+	byName := make(map[string]model.Site)
+	for _, s := range sites {
+		if _, isSSL := stripSSL(s.Name); !isSSL && s.Source == "auto_apache" {
+			byName[s.NodeID+"/"+strings.ToLower(s.Name)] = s
+		}
+	}
+
+	for _, s := range sites {
+		cleanName, wasSSL := stripSSL(s.Name)
+		if !wasSSL || s.Source != "auto_apache" {
+			continue
+		}
+		// Clean domains slice
+		var cleanDoms []string
+		seenDom := make(map[string]bool)
+		addDom := func(d string) {
+			d, _ = stripSSL(d)
+			dl := strings.ToLower(strings.TrimSpace(d))
+			if dl != "" && !seenDom[dl] {
+				seenDom[dl] = true
+				cleanDoms = append(cleanDoms, d)
+			}
+		}
+		addDom(cleanName)
+		for _, d := range s.Domains {
+			addDom(d)
+		}
+
+		key := s.NodeID + "/" + strings.ToLower(cleanName)
+		target, hasTarget := byName[key]
+		if hasTarget && target.ID != s.ID {
+			target.SSL = true
+			if target.RootDir == "" && s.RootDir != "" {
+				target.RootDir = s.RootDir
+			}
+			if target.ErrorLogPath == "" && s.ErrorLogPath != "" {
+				target.ErrorLogPath = s.ErrorLogPath
+			}
+			tSeen := make(map[string]bool)
+			for _, d := range target.Domains {
+				tSeen[strings.ToLower(d)] = true
+			}
+			for _, d := range cleanDoms {
+				if !tSeen[strings.ToLower(d)] {
+					target.Domains = append(target.Domains, d)
+					tSeen[strings.ToLower(d)] = true
+				}
+			}
+			if err := e.mergeLegacySSLSite(target, s.ID); err != nil {
+				log.Printf("[storage] 合并 Apache HTTPS 站点 %s: %v", s.ID, err)
+			} else {
+				byName[key] = target
+			}
+			continue
+		}
+
+		// Rename in place
+		s.Name = cleanName
+		s.Domains = cleanDoms
+		s.SSL = true
+		if err := e.SaveSite(s); err != nil {
+			log.Printf("[storage] 修正 Apache HTTPS 站点 %s: %v", s.ID, err)
+		} else {
+			byName[key] = s
+		}
+	}
+}
+
+func (e *Engine) mergeLegacySSLSite(target model.Site, oldID string) error {
+	target.UpdatedAt = time.Now().Unix()
+	payload, err := json.Marshal(target)
+	if err != nil {
+		return err
+	}
+	tx, err := e.statsDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE sites SET payload = ?, updated_at = ? WHERE id = ?`, string(payload), target.UpdatedAt, target.ID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO site_history_aliases (old_id, site_id) VALUES (?, ?)`, oldID, target.ID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO file_checkpoints (site_id, file_path, inode, offset, updated_at)
+		SELECT ?, file_path, inode, offset, updated_at FROM file_checkpoints WHERE site_id = ?
+		ON CONFLICT(site_id, file_path) DO UPDATE SET offset = MAX(file_checkpoints.offset, excluded.offset)
+		WHERE file_checkpoints.inode = excluded.inode`, target.ID, oldID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM sites WHERE id = ?`, oldID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (e *Engine) initStatsSchema() error {
@@ -149,6 +283,12 @@ CREATE TABLE IF NOT EXISTS sites (
 	payload TEXT NOT NULL,
 	updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS site_history_aliases (
+	old_id TEXT PRIMARY KEY,
+	site_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_site_history_aliases_site ON site_history_aliases(site_id);
 
 CREATE TABLE IF NOT EXISTS nodes (
 	id TEXT PRIMARY KEY,
@@ -424,6 +564,27 @@ CREATE TABLE IF NOT EXISTS webshell_whitelist (
 	remark TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ban_history (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ip TEXT NOT NULL,
+	country TEXT NOT NULL DEFAULT '',
+	province TEXT NOT NULL DEFAULT '',
+	city TEXT NOT NULL DEFAULT '',
+	isp TEXT NOT NULL DEFAULT '',
+	source_type TEXT NOT NULL DEFAULT 'manual',
+	reason TEXT NOT NULL DEFAULT '',
+	site_id TEXT NOT NULL DEFAULT '',
+	backend TEXT NOT NULL DEFAULT '',
+	strike_count INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL DEFAULT 0,
+	unblocked_at INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'active',
+	unblock_note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ban_hist_ip ON ban_history(ip);
+CREATE INDEX IF NOT EXISTS idx_ban_hist_created ON ban_history(created_at DESC);
 `
 	if _, err := e.statsDB.Exec(schema); err != nil {
 		return err
@@ -444,6 +605,14 @@ CREATE TABLE IF NOT EXISTS webshell_whitelist (
 	}
 	// One-time cleanup of legacy v2.0.0 fake Attack Drill rows so production is 100% real data
 	e.purgeLegacyDrillRowsOnce()
+	// Backfill any currently active blocked_ips that do not yet have an active row in ban_history
+	_, _ = e.statsDB.Exec(`
+		INSERT INTO ban_history (ip, source_type, reason, site_id, backend, created_at, expires_at, status)
+		SELECT b.ip,
+		       CASE WHEN b.created_by = 'ssh_guard' THEN 'ssh_brute' ELSE 'manual' END,
+		       b.reason, b.site_id, b.backend, b.created_at, b.expires_at, 'active'
+		FROM blocked_ips b
+		WHERE NOT EXISTS (SELECT 1 FROM ban_history h WHERE h.ip = b.ip AND h.status = 'active')`)
 	return nil
 }
 
@@ -466,38 +635,40 @@ func (e *Engine) purgeLegacyDrillRowsOnce() {
 	_, _ = e.statsDB.Exec(`INSERT INTO kv_store(k,v) VALUES('migrated_purge_drill_v21','1') ON CONFLICT(k) DO UPDATE SET v='1'`)
 }
 
+func boolPtr(v bool) *bool { return &v }
+
 func DefaultSecurityPolicy() model.SecurityPolicy {
 	return model.SecurityPolicy{
-		EnableWAFDetect:     true,
-		EnableCCDetect:      true,
-		SensitivityLevel:    "balanced",
-		CCWindowSec:         10,
-		CCThresholdReqs:     120,
-		CCBurstCapacity:     60,
-		CCSustainedQPS:      12.0,
-		WAFScoreThreshold:   5,
-		EnableCMSExclusions: true,
-		SYNFloodThreshold:   128,
-		AutoMitigate:        false,
-		AutoBanDurationSec:  3600,
-		WAFAutoBanHits:      5,
-		EnableSSHGuard:        true,
-		EnableSSHPortBlock:    true,
-		SSHAutoBan:            true,
-		SSHTieredBan:          true,
-		SSHMaxFails:           5,
-		SSLWarnDays:           14,
-		DefendedRegion:        "北京",
-		GeoBlockMode:          "off",
-		GeoCountries:          []string{},
-		GeoAllowSpiders:       true,
-		AutoBlockFakeSpider:   false,
-		EnableUptimeCheck:     true,
-		TamperKeywords:        []string{"澳门新葡京", "博彩", "六合彩", "时时彩", "真人荷官", "黄色视频"},
-		EmergencyMode:         "auto",
-		EmergencyPauseAllBans: false,
-		UnderAttackQPS:        150.0,
-		UnderAttackCPU:        85.0,
+		EnableWAFDetect:        true,
+		EnableCCDetect:         true,
+		SensitivityLevel:       "balanced",
+		CCWindowSec:            10,
+		CCThresholdReqs:        120,
+		CCBurstCapacity:        60,
+		CCSustainedQPS:         12.0,
+		WAFScoreThreshold:      5,
+		EnableCMSExclusions:    true,
+		SYNFloodThreshold:      128,
+		AutoMitigate:           false,
+		AutoBanDurationSec:     3600,
+		WAFAutoBanHits:         5,
+		EnableSSHGuard:         true,
+		EnableSSHPortBlock:     true,
+		SSHAutoBan:             true,
+		SSHTieredBan:           true,
+		SSHMaxFails:            5,
+		SSLWarnDays:            14,
+		DefendedRegion:         "北京",
+		GeoBlockMode:           "off",
+		GeoCountries:           []string{},
+		GeoAllowSpiders:        true,
+		AutoBlockFakeSpider:    false,
+		EnableUptimeCheck:      true,
+		TamperKeywords:         []string{"澳门新葡京", "博彩", "六合彩", "时时彩", "真人荷官", "黄色视频"},
+		EmergencyMode:          "auto",
+		EmergencyPauseAllBans:  false,
+		UnderAttackQPS:         150.0,
+		UnderAttackCPU:         85.0,
 		EnableCloudRules:       true,
 		EnableWebshellScan:     true,
 		WebshellDirs:           []string{"/www/wwwroot"},
@@ -505,6 +676,8 @@ func DefaultSecurityPolicy() model.SecurityPolicy {
 		EnableTieredAutoBan:    true,
 		EnablePHPProtection:    true,
 		AutoQuarantineWebshell: true,
+		EnableWebServerBlock:   false,
+		EnableLoginBruteDetect: boolPtr(true),
 	}
 }
 
@@ -536,6 +709,7 @@ func DefaultFilterRule() model.FilterRule {
 		DiskMinFreePct:     10,
 		TopRankingLimit:    100,
 		AutoRefreshSec:     10,
+		HideLocalTraffic:   boolPtr(true),
 	}
 }
 
@@ -632,6 +806,12 @@ func (e *Engine) loadOrInitSettings() error {
 				s.SMTP.AlertOnSSHBrute = true
 				s.SMTP.AlertOnUptimeTamper = true
 				s.SMTP.AlertOnSSLExpiry = true
+			}
+			if s.GlobalFilter.HideLocalTraffic == nil {
+				s.GlobalFilter.HideLocalTraffic = boolPtr(true)
+			}
+			if s.Security.EnableLoginBruteDetect == nil {
+				s.Security.EnableLoginBruteDetect = boolPtr(true)
 			}
 			s.Update.Repo = "TraceTL/Trace-SUR"
 			e.syncLegacyWhitelistIPs(s.WhitelistIPs)
@@ -761,22 +941,25 @@ func (e *Engine) Ingest(entry *model.LogEntry) {
 	if entry == nil {
 		return
 	}
-	nowSec := time.Now().Unix()
-	e.rtMu.Lock()
-	allRing := e.rtBuckets["_all"]
-	if allRing == nil {
-		allRing = &realtimeRing{}
-		e.rtBuckets["_all"] = allRing
-	}
-	allRing.add(nowSec, entry.BytesSent)
+	hideLocal := e.GetSettings().GlobalFilter.IsHideLocalTraffic()
+	if !(hideLocal && enricher.IsLocalOrSelfTraffic(entry.RemoteIP, entry.UserAgent)) {
+		nowSec := time.Now().Unix()
+		e.rtMu.Lock()
+		allRing := e.rtBuckets["_all"]
+		if allRing == nil {
+			allRing = &realtimeRing{}
+			e.rtBuckets["_all"] = allRing
+		}
+		allRing.add(nowSec, entry.BytesSent)
 
-	siteRing := e.rtBuckets[entry.SiteID]
-	if siteRing == nil {
-		siteRing = &realtimeRing{}
-		e.rtBuckets[entry.SiteID] = siteRing
+		siteRing := e.rtBuckets[entry.SiteID]
+		if siteRing == nil {
+			siteRing = &realtimeRing{}
+			e.rtBuckets[entry.SiteID] = siteRing
+		}
+		siteRing.add(nowSec, entry.BytesSent)
+		e.rtMu.Unlock()
 	}
-	siteRing.add(nowSec, entry.BytesSent)
-	e.rtMu.Unlock()
 
 	select {
 	case e.ingestCh <- entry:
@@ -820,7 +1003,7 @@ func (e *Engine) getShardDB(dayStr string) (*sql.DB, error) {
 	}
 
 	shardPath := filepath.Join(e.logsDir, fmt.Sprintf("logs_%s.db", dayStr))
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(8000)&_pragma=cache_size(-16000)", filepath.ToSlash(shardPath))
+	dsn := sqliteDSN(shardPath, 16000)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -1040,9 +1223,9 @@ func (e *Engine) flushBatch(entries []*model.LogEntry) {
 
 	type spKey struct{ nodeID, siteID, dayStr, name string }
 	type spAgg struct {
-		label                               string
-		req, verReq, fakeReq, bytes         int64
-		s2, s3, s4, s5                      int64
+		label                       string
+		req, verReq, fakeReq, bytes int64
+		s2, s3, s4, s5              int64
 	}
 	spMap := make(map[spKey]*spAgg)
 
@@ -1069,10 +1252,41 @@ func (e *Engine) flushBatch(entries []*model.LogEntry) {
 	type clKey struct{ nodeID, siteID, dayStr, cat, name string }
 	clMap := make(map[clKey]int64)
 
+	hideLocal := e.GetSettings().GlobalFilter.IsHideLocalTraffic()
 	for _, ent := range entries {
 		t := time.Unix(ent.Timestamp, 0)
 		dayStr := t.Format("20060102")
 		hourTS := (ent.Timestamp / 3600) * 3600
+
+		// Always keep daily_ip_stats so "临时显示本机/内网请求" in IPs page works on demand,
+		// while excluding local/self-IP traffic from Overview PV/UV/QPS and URI/Client/Referer rankings when HideLocalTraffic is ON.
+		isHiddenLocal := hideLocal && enricher.IsLocalOrSelfTraffic(ent.RemoteIP, ent.UserAgent)
+
+		// IP rollup
+		ik := ipKey{ent.NodeID, ent.SiteID, dayStr, ent.RemoteIP}
+		ia := ipMap[ik]
+		if ia == nil {
+			ia = &ipAgg{
+				country: ent.Country, province: ent.Province, city: ent.City,
+				isp: ent.ISP, spider: ent.SpiderLabel,
+			}
+			ipMap[ik] = ia
+		}
+		ia.req++
+		if ent.IsPV {
+			ia.pv++
+		}
+		ia.bytes += ent.BytesSent
+		if ent.Status >= 400 {
+			ia.errCnt++
+		}
+		if ent.Timestamp > ia.lastSeen {
+			ia.lastSeen = ent.Timestamp
+		}
+
+		if isHiddenLocal {
+			continue
+		}
 
 		newUV, newHourIP := e.checkNewUVAndHourIP(ent, dayStr, hourTS)
 
@@ -1115,28 +1329,6 @@ func (e *Engine) flushBatch(entries []*model.LogEntry) {
 			if ent.SpiderName != "" {
 				agg.spider++
 			}
-		}
-
-		// IP rollup
-		ik := ipKey{ent.NodeID, ent.SiteID, dayStr, ent.RemoteIP}
-		ia := ipMap[ik]
-		if ia == nil {
-			ia = &ipAgg{
-				country: ent.Country, province: ent.Province, city: ent.City,
-				isp: ent.ISP, spider: ent.SpiderLabel,
-			}
-			ipMap[ik] = ia
-		}
-		ia.req++
-		if ent.IsPV {
-			ia.pv++
-		}
-		ia.bytes += ent.BytesSent
-		if ent.Status >= 400 {
-			ia.errCnt++
-		}
-		if ent.Timestamp > ia.lastSeen {
-			ia.lastSeen = ent.Timestamp
 		}
 
 		// URI rollup (normalize path up to 256 chars)

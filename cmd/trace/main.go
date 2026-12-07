@@ -84,6 +84,24 @@ func main() {
 		case "domain-off":
 			disableDomainCLI(defaultDataDir())
 			return
+		case "record-fw-port":
+			if len(os.Args) >= 3 {
+				baota.RecordFirewallPort(defaultDataDir(), os.Args[2])
+			}
+			return
+		case "uninstall":
+			flags := flag.NewFlagSet("uninstall", flag.ExitOnError)
+			keepData := flags.Bool("keep-data", false, "保留 Trace 数据")
+			purgeData := flags.Bool("purge-data", false, "删除默认 Trace 数据目录（隔离库非空时保留）")
+			_ = flags.Parse(os.Args[2:])
+			if flags.NArg() != 0 || *keepData && *purgeData {
+				flags.Usage()
+				os.Exit(2)
+			}
+			if !uninstallCLI(defaultDataDir(), *purgeData, isInteractiveTTY()) {
+				os.Exit(1)
+			}
+			return
 		}
 	}
 
@@ -112,6 +130,7 @@ func runServerCmd(args []string) {
 	portOverride := fs.Int("port", 0, "Override HTTP listen port")
 	autoSeed := fs.Bool("seed-demo", false, "Seed initial demo sites and traffic")
 	_ = fs.Parse(args)
+	enricher.StartPublicEgressDiscovery()
 
 	store, err := storage.NewEngine(*dataDir)
 	if err != nil {
@@ -128,6 +147,7 @@ func runServerCmd(args []string) {
 	parser := collector.NewParser(locator)
 
 	fwMgr := firewall.NewManager(store)
+	fwMgr.SetLocator(locator)
 	defer fwMgr.Stop()
 
 	whDisp := notify.NewDispatcher()
@@ -365,9 +385,7 @@ func runInteractiveCLI(dataDir string) {
 			fmt.Println("✅ Trace 面板服务已重启")
 		case "6":
 			if exec.Command("systemctl", "is-active", "--quiet", "trace-panel").Run() == nil {
-				// Also remove Baota CDN real_ip standalone helper if present
-	_ = os.Remove("/www/server/panel/vhost/nginx/00_trace_cdn_realip.conf")
-	_ = exec.Command("systemctl", "stop", "trace-panel").Run()
+				_ = exec.Command("systemctl", "stop", "trace-panel").Run()
 				fmt.Println("⏹️ Trace 面板服务已停止")
 			} else {
 				_ = exec.Command("systemctl", "start", "trace-panel").Run()
@@ -381,12 +399,12 @@ func runInteractiveCLI(dataDir string) {
 		case "8":
 			runUpdateCLI(dataDir, nil)
 		case "9":
-			fmt.Print("确认卸载 Trace 面板？(输入 yes 确认卸载): ")
+			fmt.Print("确认卸载 Trace 面板并还原服务器系统设置？(输入 yes 确认卸载): ")
 			confirm, _ := reader.ReadString('\n')
 			if strings.TrimSpace(confirm) == "yes" {
 				fmt.Print("是否同时删除所有历史监控统计数据库？(y/N): ")
 				delData, _ := reader.ReadString('\n')
-				uninstallCLI(dataDir, strings.EqualFold(strings.TrimSpace(delData), "y"))
+				uninstallCLI(dataDir, strings.EqualFold(strings.TrimSpace(delData), "y"), true)
 				return
 			}
 		case "10":
@@ -605,28 +623,117 @@ func disableDomainCLI(dataDir string) {
 	fmt.Println("✅ 已解除面板域名绑定、恢复公网 IP:端口访问并清理独立反代文件（重启服务后立即生效）。")
 }
 
-func uninstallCLI(dataDir string, removeData bool) {
-	fmt.Println("正在停止服务并清理专用防火墙规则链...")
-	cleanupFirewallCLI(dataDir)
-	baota.CleanupPanelDomainProxyFiles()
-	// Also remove Baota CDN real_ip & emergency limit standalone helpers if present
-	_ = os.Remove("/www/server/panel/vhost/nginx/00_trace_cdn_realip.conf")
-	_ = os.Remove("/www/server/panel/vhost/nginx/00_trace_emergency_limit.conf")
-	_ = os.Remove("/www/server/panel/vhost/apache/00_trace_cdn_realip.conf")
-	_ = os.Remove("/www/server/panel/vhost/apache/00_trace_emergency_limit.conf")
+func uninstallCLI(dataDir string, removeData bool, interactive bool) bool {
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
+		fmt.Println("卸载需要在 Linux 上以 root 运行。")
+		return false
+	}
+	if removeData && filepath.Clean(dataDir) != baota.DefaultDataDir {
+		fmt.Println("仅支持删除默认 Trace 数据目录 /opt/trace/data。")
+		return false
+	}
+	fmt.Println("正在停止 Trace 服务并按安装前状态逐项还原服务器设置...")
 	_ = exec.Command("systemctl", "stop", "trace-panel").Run()
+
+	store, err := storage.NewEngine(dataDir)
+	if err != nil {
+		fmt.Printf("读取本机 Trace 数据失败，已保留安装目录以便重试: %v\n", err)
+		return false
+	}
+	hasQuarantine, err := store.HasQuarantinedFiles()
+	if err != nil {
+		store.Close()
+		fmt.Printf("无法读取隔离库状态: %v\n", err)
+		return false
+	}
+	if hasQuarantine {
+		removeData = false
+		fmt.Printf("隔离库仍有文件，保留 %s。\n", dataDir)
+	}
+	for _, rec := range store.ListQuarantineRecords() {
+		if rec.Status == "quarantined" {
+			if interactive {
+				fmt.Printf("保留隔离记录与样本: %q\n", rec.OrigPath)
+			}
+		}
+	}
+	cleanupErr := firewall.CleanupHostRules(store)
+	store.Close()
+	if cleanupErr != nil {
+		fmt.Printf("防火墙清理未完成，已保留安装目录以便重试: %v\n", cleanupErr)
+		return false
+	}
+
+	// 3. Revert Trace-opened firewall panel ports & sysctl changes recorded in system_changes.json
+	ledger := baota.LoadLedger(dataDir)
+	if runtime.GOOS == "linux" {
+		for _, entry := range ledger.OpenedFirewallPorts {
+			if strings.HasPrefix(entry, "ufw:") {
+				portSpec := strings.TrimPrefix(entry, "ufw:")
+				if out, err := exec.Command("ufw", "delete", "allow", portSpec).CombinedOutput(); err != nil {
+					fmt.Printf("撤销端口 %s 失败: %s (%v)\n", portSpec, out, err)
+					return false
+				}
+			} else {
+				backend, portSpec, _ := strings.Cut(entry, ":")
+				for _, scope := range []string{"runtime", "permanent"} {
+					if backend != "firewalld" && backend != "firewalld-"+scope {
+						continue
+					}
+					args := []string{}
+					if scope == "permanent" {
+						args = append(args, "--permanent")
+					}
+					if exec.Command("firewall-cmd", append(args, "--query-port="+portSpec)...).Run() == nil {
+						if out, err := exec.Command("firewall-cmd", append(args, "--remove-port="+portSpec)...).CombinedOutput(); err != nil {
+							fmt.Printf("撤销端口 %s 失败: %s (%v)\n", portSpec, out, err)
+							return false
+						}
+					}
+				}
+			}
+		}
+		if ledger.PrevTCPSynCookies != "" {
+			if err := exec.Command("sysctl", "-w", "net.ipv4.tcp_syncookies="+ledger.PrevTCPSynCookies).Run(); err != nil {
+				fmt.Printf("恢复 tcp_syncookies 失败: %v\n", err)
+				return false
+			}
+			fmt.Printf("  ↩ 已恢复内核 tcp_syncookies=%s\n", ledger.PrevTCPSynCookies)
+		}
+	}
+
+	// 4. Clean all standalone 00_trace_*.conf files across Baota & native Linux Nginx/Apache and reload safely
+	removedConfs, err := baota.CleanupAllTraceWebConfigs(dataDir)
+	if err != nil {
+		fmt.Printf("Web 配置清理未完成，已保留安装目录以便重试: %v\n", err)
+		return false
+	}
+	for _, p := range removedConfs {
+		fmt.Printf("  ↩ 已清理独立 Web 配置并重载服务: %s\n", p)
+	}
+
+	// 5. Remove systemd service & trace CLI links
 	_ = exec.Command("systemctl", "disable", "trace-panel").Run()
 	_ = os.Remove("/etc/systemd/system/trace-panel.service")
 	_ = exec.Command("systemctl", "daemon-reload").Run()
-	_ = os.Remove("/usr/local/bin/trace")
-	_ = os.Remove("/usr/bin/trace")
+	for _, path := range []string{"/usr/local/bin/trace", "/usr/bin/trace"} {
+		if target, err := os.Readlink(path); err == nil && target == "/opt/trace/trace" {
+			_ = os.Remove(path)
+		}
+	}
 	if removeData {
-		_ = os.RemoveAll("/opt/trace")
-		fmt.Println("✅ Trace 面板及全部数据已彻底卸载清理。")
+		if err := os.RemoveAll(dataDir); err != nil {
+			fmt.Printf("清理 Trace 数据目录失败: %v\n", err)
+			return false
+		}
+		_ = os.Remove("/opt/trace/trace")
+		_ = os.Remove("/opt/trace")
+		fmt.Println("Trace 面板、数据和已登记的主机配置已清理。")
 	} else {
 		_ = os.Remove("/opt/trace/trace")
-		fmt.Printf("✅ Trace 面板程序已卸载（历史数据保留在 %s）。\n", dataDir)
+		fmt.Printf("✅ Trace 面板程序已卸载并还原服务器配置（监控历史库保留在 %s）。\n", dataDir)
 	}
+	return true
 }
 
 func restartSystemdQuiet() {

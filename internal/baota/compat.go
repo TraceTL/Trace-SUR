@@ -1,14 +1,19 @@
 package baota
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"trace-panel/internal/enricher"
 	"trace-panel/internal/model"
@@ -22,6 +27,7 @@ const (
 	TraceCDNRealIPFile      = "00_trace_cdn_realip.conf"
 	TraceEmergencyLimitFile = "00_trace_emergency_limit.conf"
 	TracePanelProxyFile     = "00_trace_panel_proxy.conf"
+	TraceWAFBlockFile       = "00_trace_waf_block.conf"
 
 	// Legacy exported path constants retained for compatibility
 	TraceCDNRealIPConf      = "/www/server/panel/vhost/nginx/00_trace_cdn_realip.conf"
@@ -58,6 +64,7 @@ func DetectEnv(compatEnabled bool, directCDNHits int64) model.BaotaEnvStatus {
 
 	cdnPath := filepath.Join(primaryVhost, TraceCDNRealIPFile)
 	limPath := filepath.Join(primaryVhost, TraceEmergencyLimitFile)
+	wafBlockPath := filepath.Join(primaryVhost, TraceWAFBlockFile)
 	proxyDir := nginxDir
 	if proxyDir == "" {
 		proxyDir = apacheVhostDir
@@ -83,6 +90,7 @@ func DetectEnv(compatEnabled bool, directCDNHits int64) model.BaotaEnvStatus {
 		NginxConfDir:           nginxDir,
 		ApacheConfDir:          apacheDir,
 		PanelProxyConfPath:     proxyPath,
+		WAFBlockConfPath:       wafBlockPath,
 	}
 
 	if info, err := os.Stat(BaotaPanelDir); err == nil && info.IsDir() {
@@ -106,6 +114,9 @@ func DetectEnv(compatEnabled bool, directCDNHits int64) model.BaotaEnvStatus {
 	}
 	if fileExists(nginxDir, TracePanelProxyFile) || fileExists(apacheVhostDir, TracePanelProxyFile) {
 		st.PanelProxyActive = true
+	}
+	if fileExists(nginxDir, TraceWAFBlockFile) || fileExists(apacheDir, TraceWAFBlockFile) {
+		st.WAFBlockActive = true
 	}
 	return st
 }
@@ -198,11 +209,8 @@ func BuildCDNRealIPSnippet(customCIDRs []string) string {
 	for _, cidr := range enricher.BuiltinTrustedCDNCIDRs {
 		sb.WriteString(fmt.Sprintf("set_real_ip_from %s;\n", cidr))
 	}
-	for _, cidr := range customCIDRs {
-		cidr = strings.TrimSpace(cidr)
-		if cidr != "" {
-			sb.WriteString(fmt.Sprintf("set_real_ip_from %s;\n", cidr))
-		}
+	for _, cidr := range sanitizeBlockIPs(customCIDRs) {
+		sb.WriteString(fmt.Sprintf("set_real_ip_from %s;\n", cidr))
 	}
 	sb.WriteString("\nreal_ip_header X-Forwarded-For;\n")
 	sb.WriteString("real_ip_recursive on;\n")
@@ -217,12 +225,12 @@ func BuildApacheCDNRealIPSnippet(customCIDRs []string) string {
 	for _, cidr := range enricher.BuiltinTrustedCDNCIDRs {
 		sb.WriteString(fmt.Sprintf("    RemoteIPTrustedProxy %s\n", cidr))
 	}
-	for _, cidr := range customCIDRs {
-		cidr = strings.TrimSpace(cidr)
-		if cidr != "" {
-			sb.WriteString(fmt.Sprintf("    RemoteIPTrustedProxy %s\n", cidr))
-		}
+	for _, cidr := range sanitizeBlockIPs(customCIDRs) {
+		sb.WriteString(fmt.Sprintf("    RemoteIPTrustedProxy %s\n", cidr))
 	}
+	sb.WriteString("</IfModule>\n")
+	sb.WriteString("<IfModule log_config_module>\n")
+	sb.WriteString("    LogFormat \"%a %l %u %t \\\"%r\\\" %>s %b \\\"%{Referer}i\\\" \\\"%{User-Agent}i\\\"\" combined\n")
 	sb.WriteString("</IfModule>\n")
 	return sb.String()
 }
@@ -494,46 +502,241 @@ func CleanupPanelDomainProxyFiles() {
 	}
 }
 
-func applyNginxStandalone(nginxBin, confPath string, enable bool, content string) error {
-	if !enable {
-		_ = os.Remove(confPath)
-		if out, err := exec.Command(nginxBin, "-t").CombinedOutput(); err != nil {
-			return fmt.Errorf("移除后 nginx -t 异常: %s", string(out))
+// ==================== Web-Layer Real-IP Blocklist (CDN L7 403 Shield) ====================
+
+func sanitizeBlockIPs(ips []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, raw := range ips {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || seen[raw] {
+			continue
 		}
-		_ = exec.Command(nginxBin, "-s", "reload").Run()
+		if strings.Contains(raw, "/") {
+			if _, ipNet, err := net.ParseCIDR(raw); err == nil {
+				s := ipNet.String()
+				if !seen[s] {
+					seen[s] = true
+					out = append(out, s)
+				}
+			}
+			continue
+		}
+		if parsed := net.ParseIP(raw); parsed != nil && !parsed.IsLoopback() {
+			s := parsed.String()
+			if !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func BuildNginxBlocklistSnippet(ips []string) string {
+	clean := sanitizeBlockIPs(ips)
+	var sb strings.Builder
+	sb.WriteString("# Managed by Trace Panel (Nginx CDN Real-IP 403 Blocklist)\n")
+	sb.WriteString("# Safe standalone include; automatically removed on uninstall.\n")
+	if len(clean) == 0 {
+		sb.WriteString("# No active blocked IPs.\n")
+		return sb.String()
+	}
+	for _, ip := range clean {
+		sb.WriteString("deny " + ip + ";\n")
+	}
+	return sb.String()
+}
+
+func BuildApacheBlocklistSnippet(ips []string) string {
+	clean := sanitizeBlockIPs(ips)
+	var sb strings.Builder
+	sb.WriteString("# Managed by Trace Panel (Apache 2.4 CDN Real-IP 403 Blocklist)\n")
+	sb.WriteString("# Safe standalone include; automatically removed on uninstall.\n")
+	if len(clean) == 0 {
+		sb.WriteString("# No active blocked IPs.\n")
+		return sb.String()
+	}
+	// Apply a denial only when a listed client matches. Other clients retain the site's existing authorization.
+	for _, ip := range clean {
+		sb.WriteString("<If \"-R '" + ip + "'\">\n    Require all denied\n</If>\n")
+	}
+	return sb.String()
+}
+
+// ApplyWebServerBlocklist syncs or removes 00_trace_waf_block.conf across detected Nginx/Apache servers.
+func ApplyWebServerBlocklist(dataDir string, enable bool, ips []string) error {
+	if runtime.GOOS != "linux" {
 		return nil
 	}
-	if err := os.WriteFile(confPath, []byte(content), 0644); err != nil {
-		return fmt.Errorf("写入配置失败: %w", err)
+	ips = append([]string(nil), ips...)
+	sort.Strings(ips)
+	var errs []string
+	found := false
+	if nginxDir := detectNginxConfDir(); nginxDir != "" {
+		if nginxBin := findNginxBinary(); nginxBin != "" {
+			found = true
+			confPath := filepath.Join(nginxDir, TraceWAFBlockFile)
+			if err := applyNginxStandaloneWithDataDir(dataDir, nginxBin, confPath, enable, BuildNginxBlocklistSnippet(ips)); err != nil {
+				errs = append(errs, "Nginx: "+err.Error())
+			}
+		}
 	}
-	if out, err := exec.Command(nginxBin, "-t").CombinedOutput(); err != nil {
-		_ = os.Remove(confPath)
-		return fmt.Errorf("nginx -t 语法校验未通过，已自动回滚删除: %s", string(out))
+	if apacheDir := detectApacheConfDir(); apacheDir != "" {
+		if apacheBin := findApacheBinary(); apacheBin != "" {
+			found = true
+			confPath := filepath.Join(apacheDir, TraceWAFBlockFile)
+			if err := applyApacheStandaloneWithDataDir(dataDir, apacheBin, confPath, enable, BuildApacheBlocklistSnippet(ips)); err != nil {
+				errs = append(errs, "Apache: "+err.Error())
+			}
+		}
 	}
-	if out, err := exec.Command(nginxBin, "-s", "reload").CombinedOutput(); err != nil {
-		return fmt.Errorf("Nginx 重载失败: %s", string(out))
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	if enable && !found {
+		return fmt.Errorf("找不到可重载的 Nginx 或 Apache 配置目录")
 	}
 	return nil
 }
 
-func applyApacheStandalone(apacheBin, confPath string, enable bool, content string) error {
-	if !enable {
-		_ = os.Remove(confPath)
-		if out, err := exec.Command(apacheBin, "-t").CombinedOutput(); err != nil {
-			return fmt.Errorf("移除后 Apache 语法校验异常: %s", string(out))
+// CleanupAllTraceWebConfigs removes every 00_trace_*.conf written across Baota & native Linux Nginx/Apache dirs and reloads.
+func CleanupAllTraceWebConfigs(dataDir string) ([]string, error) {
+	var removed []string
+	var cleanupErr error
+	seen := make(map[string]bool)
+	tryRemove := func(p string, apache bool) {
+		p = filepath.Clean(p)
+		if p == "" || seen[p] {
+			return
 		}
-		_ = reloadApache(apacheBin)
+		seen[p] = true
+		info, err := os.Lstat(p)
+		if os.IsNotExist(err) || err == nil && !info.Mode().IsRegular() {
+			return
+		}
+		if err == nil {
+			var data []byte
+			data, err = os.ReadFile(p)
+			if err == nil && !bytes.HasPrefix(data, []byte(managedWebConfig)) {
+				return
+			}
+		}
+		if err == nil && apache && findApacheBinary() != "" {
+			err = applyApacheStandaloneWithDataDir(dataDir, findApacheBinary(), p, false, "")
+		} else if err == nil && !apache && findNginxBinary() != "" {
+			err = applyNginxStandaloneWithDataDir(dataDir, findNginxBinary(), p, false, "")
+		} else if err == nil {
+			err = fmt.Errorf("缺少可校验并重载配置的 Web 服务命令")
+		}
+		if err != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("%s: %w", p, err))
+		} else {
+			removed = append(removed, p)
+		}
+	}
+
+	nginxDirs := []string{
+		BaotaVhostNginxDir,
+		"/etc/nginx/conf.d",
+		"/usr/local/nginx/conf/vhost",
+		"/usr/local/openresty/nginx/conf/conf.d",
+		"/opt/1panel/apps/openresty/openresty/conf/conf.d",
+	}
+	apacheDirs := []string{
+		BaotaVhostApacheDir,
+		"/etc/apache2/conf-enabled",
+		"/etc/apache2/sites-enabled",
+		"/etc/httpd/conf.d",
+		"/usr/local/apache/conf/vhost",
+		"/www/server/apache/conf/vhost",
+	}
+	traceFiles := []string{TraceCDNRealIPFile, TraceEmergencyLimitFile, TracePanelProxyFile, TraceWAFBlockFile}
+	for _, d := range nginxDirs {
+		for _, f := range traceFiles {
+			tryRemove(filepath.Join(d, f), false)
+		}
+	}
+	for _, d := range apacheDirs {
+		for _, f := range traceFiles {
+			tryRemove(filepath.Join(d, f), true)
+		}
+	}
+	return removed, cleanupErr
+}
+
+func applyNginxStandalone(nginxBin, confPath string, enable bool, content string) error {
+	return applyNginxStandaloneWithDataDir(DefaultDataDir, nginxBin, confPath, enable, content)
+}
+
+func applyNginxStandaloneWithDataDir(dataDir, nginxBin, confPath string, enable bool, content string) error {
+	return applyStandalone(dataDir, nginxBin, confPath, enable, content, func() error {
+		out, err := exec.Command(nginxBin, "-s", "reload").CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("Nginx 重载失败: %s: %w", string(out), err)
+		}
+		return nil
+	})
+}
+
+func applyApacheStandalone(apacheBin, confPath string, enable bool, content string) error {
+	return applyApacheStandaloneWithDataDir(DefaultDataDir, apacheBin, confPath, enable, content)
+}
+
+func applyApacheStandaloneWithDataDir(dataDir, apacheBin, confPath string, enable bool, content string) error {
+	return applyStandalone(dataDir, apacheBin, confPath, enable, content, func() error { return reloadApache(apacheBin) })
+}
+
+var webConfigMu sync.Mutex
+
+const managedWebConfig = "# Managed by Trace Panel ("
+
+func applyStandalone(dataDir, bin, path string, enable bool, content string, reload func() error) error {
+	webConfigMu.Lock()
+	defer webConfigMu.Unlock()
+	info, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	var prior []byte
+	if info != nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("配置路径不是普通文件: %s", path)
+		}
+		prior, err = os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.HasPrefix(prior, []byte(managedWebConfig)) {
+			return fmt.Errorf("配置文件由其他程序管理: %s", path)
+		}
+	}
+	if !enable && info == nil || enable && bytes.Equal(prior, []byte(content)) {
 		return nil
 	}
-	if err := os.WriteFile(confPath, []byte(content), 0644); err != nil {
-		return fmt.Errorf("写入配置失败: %w", err)
+	if enable {
+		err = os.WriteFile(path, []byte(content), 0644)
+	} else {
+		err = os.Remove(path)
 	}
-	if out, err := exec.Command(apacheBin, "-t").CombinedOutput(); err != nil {
-		_ = os.Remove(confPath)
-		return fmt.Errorf("Apache 语法校验未通过，已自动回滚删除: %s", string(out))
+	if err != nil {
+		return err
 	}
-	if err := reloadApache(apacheBin); err != nil {
-		return fmt.Errorf("Apache 平滑重载失败: %w", err)
+	if out, testErr := exec.Command(bin, "-t").CombinedOutput(); testErr != nil {
+		err = fmt.Errorf("配置语法校验失败: %s: %w", string(out), testErr)
+	} else {
+		err = reload()
+	}
+	if err != nil {
+		if info != nil {
+			return errors.Join(err, os.WriteFile(path, prior, info.Mode().Perm()))
+		}
+		return errors.Join(err, os.Remove(path))
+	}
+	if enable {
+		RecordWebConf(dataDir, path)
+	} else {
+		UnrecordWebConf(dataDir, path)
 	}
 	return nil
 }

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import type { EChartsOption } from 'echarts';
 import { Share2, AlertTriangle, ShieldBan, Search, ExternalLink } from 'lucide-react';
 import { apiFetch, buildTimeQuery, formatBytes, formatNumber, GOOGLE_PALETTE, TimeRangeState } from '../api';
 import { EChartBox } from '../components/EChartBox';
@@ -22,16 +23,19 @@ export const ReferersPage: React.FC<{
   const [items, setItems] = useState<any[]>([]);
   const [hotlinkTarget, setHotlinkTarget] = useState<any | null>(null);
   const [creatingRule, setCreatingRule] = useState(false);
+  const [category, setCategory] = useState('all');
+  const [domain, setDomain] = useState('');
+  const [search, setSearch] = useState('');
 
   const load = () => {
-    apiFetch<{ items: any[] }>(`/api/v1/referers?${buildTimeQuery(timeRange)}&site_id=${encodeURIComponent(siteId)}&limit=100`)
+    apiFetch<{ items: any[] }>(`/api/v1/referers?${buildTimeQuery(timeRange)}&site_id=${encodeURIComponent(siteId)}&limit=100&category=${category}&search=${encodeURIComponent(search)}`)
       .then((res) => setItems(res.items || []))
       .catch((e) => notify(e.message, true));
   };
 
   useEffect(() => {
     load();
-  }, [siteId, timeRange, refreshTick]);
+  }, [siteId, timeRange, refreshTick, category, search]);
 
   const totals = useMemo(() => {
     let direct = 0;
@@ -51,7 +55,7 @@ export const ReferersPage: React.FC<{
     return { direct, search, external, hotlinkBytes, hotlinkDomains };
   }, [items]);
 
-  const pieOption = useMemo(() => {
+  const pieOption = useMemo<EChartsOption>(() => {
     const byCat: Record<string, number> = {};
     for (const it of items) {
       const lbl = CAT_META[it.category]?.label || it.category;
@@ -72,7 +76,7 @@ export const ReferersPage: React.FC<{
     };
   }, [items]);
 
-  const extBarOption = useMemo(() => {
+  const extBarOption = useMemo<EChartsOption>(() => {
     const extList = items.filter((i) => i.domain !== '(direct)' && i.category !== 'internal').slice(0, 8);
     return {
       tooltip: {
@@ -185,6 +189,15 @@ export const ReferersPage: React.FC<{
               当非本站的第三方外部域名请求中超过 70% 为图片/音视频/压缩包等静态资源时，系统自动标记为「疑似盗链」
             </p>
           </div>
+          <form className="flex flex-wrap items-end gap-2 text-xs" onSubmit={(e) => { e.preventDefault(); setSearch(domain.trim()); }}>
+            <label>渠道<select className="g-input !py-1.5" value={category} onChange={(e) => setCategory(e.target.value)}>
+              <option value="all">全部渠道</option>
+              {Object.entries(CAT_META).map(([key, meta]) => <option key={key} value={key}>{meta.label}</option>)}
+              <option value="hotlink">疑似盗链</option>
+            </select></label>
+            <label>来源域名<input className="g-input !py-1.5" value={domain} onChange={(e) => setDomain(e.target.value)} /></label>
+            <button type="submit" className="g-btn-secondary !text-xs">查询</button>
+          </form>
         </div>
 
         <div className="overflow-x-auto">

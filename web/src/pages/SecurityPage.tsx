@@ -69,6 +69,10 @@ export const SecurityPage: React.FC<{
   const [events, setEvents] = useState<any[]>([]);
   const [eventsTotal, setEventsTotal] = useState(0);
   const [catFilter, setCatFilter] = useState('all');
+  const [eventSearch, setEventSearch] = useState({ ip: '', location: '' });
+  const [eventQuery, setEventQuery] = useState(eventSearch);
+  const [severity, setSeverity] = useState('all');
+  const [banStatus, setBanStatus] = useState('all');
   const [webshells, setWebshells] = useState<any[]>([]);
   const [webshellDirs, setWebshellDirs] = useState<string[]>(['/www/wwwroot']);
   const [quarantineItems, setQuarantineItems] = useState<any[]>([]);
@@ -84,7 +88,8 @@ export const SecurityPage: React.FC<{
       .then(setPosture)
       .catch((e) => notify(e.message, true));
 
-    apiFetch(`/api/v1/security/events?${q}&category=${catFilter}&page=1&page_size=50`)
+    const eventParams = new URLSearchParams({ ...eventQuery, severity, ban_status: banStatus, category: catFilter, page: '1', page_size: '50' });
+    apiFetch(`/api/v1/security/events?${q}&${eventParams}`)
       .then((res) => {
         setEvents(res.items || []);
         setEventsTotal(res.total || 0);
@@ -261,7 +266,7 @@ export const SecurityPage: React.FC<{
 
   useEffect(() => {
     loadAll();
-  }, [siteId, timeRange, catFilter, refreshTick]);
+  }, [siteId, timeRange, catFilter, refreshTick, eventQuery, severity, banStatus]);
 
   const mapOption = useMemo<echarts.EChartsOption>(() => {
     const defended = posture?.defended_region || '北京';
@@ -367,6 +372,7 @@ export const SecurityPage: React.FC<{
         {
           name: '攻击区域热力',
           type: 'map',
+          map: mapMode,
           geoIndex: 0,
           data: choroplethData,
         },
@@ -620,7 +626,7 @@ export const SecurityPage: React.FC<{
         </div>
 
         <div className="pt-2 border-t border-gdivider flex flex-wrap items-center justify-between gap-3">
-          <SlidingTabs
+          <SlidingTabs<typeof subView>
             layoutId="security-center-subview"
             size="xs"
             value={subView}
@@ -1030,7 +1036,7 @@ export const SecurityPage: React.FC<{
                     实时真实攻击来源地区分布与轨迹飞线图（离线矢量引擎）
                   </h3>
                 </div>
-                <SlidingTabs
+                <SlidingTabs<typeof mapMode>
                   layoutId="attack-map-view-tabs"
                   size="xs"
                   value={mapMode}
@@ -1122,6 +1128,7 @@ export const SecurityPage: React.FC<{
                   { k: 'webshell', l: 'WebShell 后门' },
                   { k: 'custom_rule', l: '自定义规则' },
                   { k: 'ssh_brute', l: 'SSH 爆破' },
+                  { k: 'brute_scan', l: '网站爆破 / 目录扫描' },
                 ].map((item) => (
                   <button
                     key={item.k}
@@ -1138,6 +1145,18 @@ export const SecurityPage: React.FC<{
               </div>
             </div>
 
+            <form className="flex flex-wrap items-end gap-3 border-b border-gdivider px-4 py-3 text-xs"
+              onSubmit={(e) => { e.preventDefault(); setEventQuery({ ...eventSearch }); }}>
+              <label>攻击源 IP<input className="g-input !py-1.5" value={eventSearch.ip} onChange={(e) => setEventSearch({ ...eventSearch, ip: e.target.value })} /></label>
+              <label>国家或省份<input className="g-input !py-1.5" value={eventSearch.location} onChange={(e) => setEventSearch({ ...eventSearch, location: e.target.value })} /></label>
+              <label>风险等级<select className="g-input !py-1.5" value={severity} onChange={(e) => setSeverity(e.target.value)}>
+                <option value="all">全部等级</option><option value="critical">严重</option><option value="high">高危</option><option value="medium">中危</option><option value="low">低危</option>
+              </select></label>
+              <label>处置状态<select className="g-input !py-1.5" value={banStatus} onChange={(e) => setBanStatus(e.target.value)}>
+                <option value="all">全部状态</option><option value="banned">已自动封禁</option><option value="alert_only">仅告警</option>
+              </select></label>
+              <button type="submit" className="g-btn-secondary !text-xs">查询</button>
+            </form>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs tabular-nums">
                 <thead className="bg-gsurface border-b border-gdivider text-gmuted">

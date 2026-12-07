@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import type { EChartsOption } from 'echarts';
 import { MonitorSmartphone, Laptop, Globe } from 'lucide-react';
 import { apiFetch, buildTimeQuery, formatNumber, GOOGLE_PALETTE, TimeRangeState } from '../api';
 import { EChartBox } from '../components/EChartBox';
@@ -64,7 +65,7 @@ const ClientDimensionCard: React.FC<{
   subtitle: string;
   items: any[];
 }> = ({ icon, title, subtitle, items }) => {
-  const option = {
+  const option: EChartsOption = {
     color: GOOGLE_PALETTE,
     tooltip: { trigger: 'item', backgroundColor: '#fff', borderColor: '#DADCE0' },
     legend: { bottom: 0, icon: 'circle', itemWidth: 8, textStyle: { color: '#5F6368', fontSize: 11 } },

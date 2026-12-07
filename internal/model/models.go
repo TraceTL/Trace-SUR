@@ -43,44 +43,50 @@ type UpdateConfig struct {
 
 // SecurityPolicy configures L3/L4/L7 CC & DDoS detection, passive WAF, SSH guard, SSL checks, and auto-mitigation.
 type SecurityPolicy struct {
-	EnableWAFDetect     bool    `json:"enable_waf_detect"`
-	EnableCCDetect      bool    `json:"enable_cc_detect"`
-	SensitivityLevel    string  `json:"sensitivity_level"`     // "relaxed" | "balanced" | "strict"
-	CCWindowSec         int     `json:"cc_window_sec"`         // Default 10s
-	CCThresholdReqs     int     `json:"cc_threshold_reqs"`     // Default 120
-	CCBurstCapacity     int     `json:"cc_burst_capacity"`     // CrowdSec token-bucket burst allowance (default 60)
-	CCSustainedQPS      float64 `json:"cc_sustained_qps"`      // Sustained refill rate per IP (default 12.0 req/s)
-	WAFScoreThreshold   int     `json:"waf_score_threshold"`   // OWASP CRS anomaly score threshold (default 5)
-	EnableCMSExclusions bool    `json:"enable_cms_exclusions"` // WordPress / phpMyAdmin / Halo / Typecho exclusions
-	SYNFloodThreshold   int     `json:"syn_flood_threshold"`   // Default 128 SYN_RECV sockets
-	AutoMitigate        bool    `json:"auto_mitigate"`         // Auto-ban via kernel firewall on threshold breach
-	AutoBanDurationSec  int64   `json:"auto_ban_duration_sec"` // Default 3600s
-	WAFAutoBanHits      int     `json:"waf_auto_ban_hits"`     // Default 5 high-risk WAF payloads -> auto-ban
-	EnableSSHGuard        bool     `json:"enable_ssh_guard"`        // Monitor /var/log/auth.log, /var/log/secure & journald
-	EnableSSHPortBlock    bool     `json:"enable_ssh_port_block"`   // Legacy alias (synced with SSHAutoBan)
-	SSHAutoBan            bool     `json:"ssh_auto_ban"`            // Independent SSH brute-force auto-ban (default true)
-	SSHTieredBan          bool     `json:"ssh_tiered_ban"`          // Progressive recidive ban: 15m -> 2h -> 24h (default true)
-	SSHMaxFails           int      `json:"ssh_max_fails"`           // Default 5 failed logins -> auto-ban
-	SSLWarnDays           int      `json:"ssl_warn_days"`           // Default 14 days
-	DefendedRegion        string   `json:"defended_region"`         // Map flyline destination
-	GeoBlockMode          string   `json:"geo_block_mode"`          // "off" | "block_overseas" | "block_list" | "allow_list"
-	GeoCountries          []string `json:"geo_countries"`           // Target countries/provinces
-	GeoAllowSpiders       bool     `json:"geo_allow_spiders"`       // Auto-exempt verified Googlebot/Bingbot from Geo block
-	AutoBlockFakeSpider   bool     `json:"auto_block_fake_spider"`
-	EnableUptimeCheck     bool     `json:"enable_uptime_check"`
-	TamperKeywords        []string `json:"tamper_keywords"`
-	EmergencyMode         string   `json:"emergency_mode"`          // "auto" | "forced_on" | "forced_off"
-	EmergencyPauseAllBans bool     `json:"emergency_pause_all_bans"`
-	UnderAttackQPS        float64  `json:"under_attack_qps"`        // Default 150 req/s
-	UnderAttackCPU        float64  `json:"under_attack_cpu"`        // Default 85%
-	EnableCloudRules       bool     `json:"enable_cloud_rules"`       // Auto hot-update Cloud CVE & OWASP CRS feed
-	CloudRuleFeedURL       string   `json:"cloud_rule_feed_url"`      // Optional custom mirror URL
-	EnableWebshellScan     bool     `json:"enable_webshell_scan"`     // Webroot webshell monitor
-	WebshellDirs           []string `json:"webshell_dirs"`            // Monitored directories (auto-includes site roots)
-	BanScoreThreshold      int      `json:"ban_score_threshold"`      // 10-min rolling risk score threshold (default 10)
-	EnableTieredAutoBan    bool     `json:"enable_tiered_auto_ban"`   // 15m -> 2h -> 24h -> 7d progressive auto-ban
-	EnablePHPProtection    bool     `json:"enable_php_protection"`    // HTTP-layer PHP injection & upload protection
-	AutoQuarantineWebshell bool     `json:"auto_quarantine_webshell"` // Auto-quarantine critical backdoors into vault
+	EnableWAFDetect        bool     `json:"enable_waf_detect"`
+	EnableCCDetect         bool     `json:"enable_cc_detect"`
+	SensitivityLevel       string   `json:"sensitivity_level"`     // "relaxed" | "balanced" | "strict"
+	CCWindowSec            int      `json:"cc_window_sec"`         // Default 10s
+	CCThresholdReqs        int      `json:"cc_threshold_reqs"`     // Default 120
+	CCBurstCapacity        int      `json:"cc_burst_capacity"`     // CrowdSec token-bucket burst allowance (default 60)
+	CCSustainedQPS         float64  `json:"cc_sustained_qps"`      // Sustained refill rate per IP (default 12.0 req/s)
+	WAFScoreThreshold      int      `json:"waf_score_threshold"`   // OWASP CRS anomaly score threshold (default 5)
+	EnableCMSExclusions    bool     `json:"enable_cms_exclusions"` // WordPress / phpMyAdmin / Halo / Typecho exclusions
+	SYNFloodThreshold      int      `json:"syn_flood_threshold"`   // Default 128 SYN_RECV sockets
+	AutoMitigate           bool     `json:"auto_mitigate"`         // Auto-ban via kernel firewall on threshold breach
+	AutoBanDurationSec     int64    `json:"auto_ban_duration_sec"` // Default 3600s
+	WAFAutoBanHits         int      `json:"waf_auto_ban_hits"`     // Default 5 high-risk WAF payloads -> auto-ban
+	EnableSSHGuard         bool     `json:"enable_ssh_guard"`      // Monitor /var/log/auth.log, /var/log/secure & journald
+	EnableSSHPortBlock     bool     `json:"enable_ssh_port_block"` // Legacy alias (synced with SSHAutoBan)
+	SSHAutoBan             bool     `json:"ssh_auto_ban"`          // Independent SSH brute-force auto-ban (default true)
+	SSHTieredBan           bool     `json:"ssh_tiered_ban"`        // Progressive recidive ban: 15m -> 2h -> 24h (default true)
+	SSHMaxFails            int      `json:"ssh_max_fails"`         // Default 5 failed logins -> auto-ban
+	SSLWarnDays            int      `json:"ssl_warn_days"`         // Default 14 days
+	DefendedRegion         string   `json:"defended_region"`       // Map flyline destination
+	GeoBlockMode           string   `json:"geo_block_mode"`        // "off" | "block_overseas" | "block_list" | "allow_list"
+	GeoCountries           []string `json:"geo_countries"`         // Target countries/provinces
+	GeoAllowSpiders        bool     `json:"geo_allow_spiders"`     // Auto-exempt verified Googlebot/Bingbot from Geo block
+	AutoBlockFakeSpider    bool     `json:"auto_block_fake_spider"`
+	EnableUptimeCheck      bool     `json:"enable_uptime_check"`
+	TamperKeywords         []string `json:"tamper_keywords"`
+	EmergencyMode          string   `json:"emergency_mode"` // "auto" | "forced_on" | "forced_off"
+	EmergencyPauseAllBans  bool     `json:"emergency_pause_all_bans"`
+	UnderAttackQPS         float64  `json:"under_attack_qps"`                    // Default 150 req/s
+	UnderAttackCPU         float64  `json:"under_attack_cpu"`                    // Default 85%
+	EnableCloudRules       bool     `json:"enable_cloud_rules"`                  // Auto hot-update Cloud CVE & OWASP CRS feed
+	CloudRuleFeedURL       string   `json:"cloud_rule_feed_url"`                 // Optional custom mirror URL
+	EnableWebshellScan     bool     `json:"enable_webshell_scan"`                // Webroot webshell monitor
+	WebshellDirs           []string `json:"webshell_dirs"`                       // Monitored directories (auto-includes site roots)
+	BanScoreThreshold      int      `json:"ban_score_threshold"`                 // 10-min rolling risk score threshold (default 10)
+	EnableTieredAutoBan    bool     `json:"enable_tiered_auto_ban"`              // 15m -> 2h -> 24h -> 7d progressive auto-ban
+	EnablePHPProtection    bool     `json:"enable_php_protection"`               // HTTP-layer PHP injection & upload protection
+	AutoQuarantineWebshell bool     `json:"auto_quarantine_webshell"`            // Auto-quarantine critical backdoors into vault
+	EnableWebServerBlock   bool     `json:"enable_web_server_block"`             // Sync active bans to Nginx/Apache 00_trace_waf_block.conf (for CDN real-IP 403)
+	EnableLoginBruteDetect *bool    `json:"enable_login_brute_detect,omitempty"` // Detect slow auth stuffing & 404 dir scans (default true)
+}
+
+func (s SecurityPolicy) IsLoginBruteDetectEnabled() bool {
+	return s.EnableLoginBruteDetect == nil || *s.EnableLoginBruteDetect
 }
 
 // WebhookConfig configures instant push alerts across Telegram, WeCom, DingTalk, and Feishu.
@@ -134,8 +140,8 @@ type CustomDefenseRule struct {
 	Name        string `json:"name"`
 	Enabled     bool   `json:"enabled"`
 	Priority    int    `json:"priority"`
-	Field       string `json:"field"`        // "uri"|"query"|"ua"|"ip"|"referer"|"method"|"post_body"|"country"|"province"
-	Operator    string `json:"operator"`     // "contains"|"not_contains"|"equals"|"prefix"|"regex"
+	Field       string `json:"field"`    // "uri"|"query"|"ua"|"ip"|"referer"|"method"|"post_body"|"country"|"province"
+	Operator    string `json:"operator"` // "contains"|"not_contains"|"equals"|"prefix"|"regex"
 	Pattern     string `json:"pattern"`
 	WindowSec   int    `json:"window_sec"`   // 0 = immediate; >0 = sliding rate window
 	Threshold   int    `json:"threshold"`    // >=1 hits in WindowSec
@@ -149,8 +155,8 @@ type CustomDefenseRule struct {
 // WhitelistEntry manages IP/CIDR and URL path exemptions with full audit metadata and 1-click removal.
 type WhitelistEntry struct {
 	ID        string `json:"id"`
-	Type      string `json:"type"`   // "ip" | "uri"
-	Value     string `json:"value"`  // e.g. "203.0.113.8" or "203.0.113.0/24" or "/api/webhook/notify"
+	Type      string `json:"type"`  // "ip" | "uri"
+	Value     string `json:"value"` // e.g. "203.0.113.8" or "203.0.113.0/24" or "/api/webhook/notify"
 	Remark    string `json:"remark"`
 	Source    string `json:"source"` // "manual" | "security_event" | "system"
 	CreatedAt int64  `json:"created_at"`
@@ -158,13 +164,13 @@ type WhitelistEntry struct {
 
 // BaotaEnvStatus describes host Baota Panel compatibility state and CDN real_ip integration.
 type BaotaEnvStatus struct {
-	Detected          bool   `json:"detected"`
-	CompatEnabled     bool   `json:"compat_enabled"`
-	PanelDir          string `json:"panel_dir"`
-	PanelPort         int    `json:"panel_port"`
-	SSHPort           int    `json:"ssh_port"`
-	VhostDir          string `json:"vhost_dir"`
-	LogsDir           string `json:"logs_dir"`
+	Detected               bool   `json:"detected"`
+	CompatEnabled          bool   `json:"compat_enabled"`
+	PanelDir               string `json:"panel_dir"`
+	PanelPort              int    `json:"panel_port"`
+	SSHPort                int    `json:"ssh_port"`
+	VhostDir               string `json:"vhost_dir"`
+	LogsDir                string `json:"logs_dir"`
 	CDNRealIPConfPath      string `json:"cdn_realip_conf_path"`
 	CDNRealIPActive        bool   `json:"cdn_realip_active"`
 	EmergencyLimitConfPath string `json:"emergency_limit_conf_path"`
@@ -177,6 +183,8 @@ type BaotaEnvStatus struct {
 	ApacheConfDir          string `json:"apache_conf_dir"`
 	PanelProxyConfPath     string `json:"panel_proxy_conf_path"`
 	PanelProxyActive       bool   `json:"panel_proxy_active"`
+	WAFBlockConfPath       string `json:"waf_block_conf_path"`
+	WAFBlockActive         bool   `json:"waf_block_active"`
 }
 
 // AdminAuditEntry records panel logins, 2FA events, emergency toggles, and configuration changes.
@@ -303,29 +311,34 @@ type FilterRule struct {
 	DiskMinFreePct     int      `json:"disk_min_free_pct"`
 	TopRankingLimit    int      `json:"top_ranking_limit"`
 	AutoRefreshSec     int      `json:"auto_refresh_sec"`
+	HideLocalTraffic   *bool    `json:"hide_local_traffic,omitempty"` // Default true: hide 127.0.0.1, host self-IP, and TraceHealthMonitor probes
+}
+
+func (f FilterRule) IsHideLocalTraffic() bool {
+	return f.HideLocalTraffic == nil || *f.HideLocalTraffic
 }
 
 // SMTPConfig holds email notification settings for weekly/monthly reports and real-time security alerts.
 type SMTPConfig struct {
-	Enabled            bool     `json:"enabled"`
-	Host               string   `json:"host"`
-	Port               int      `json:"port"`
-	Username           string   `json:"username"`
-	Password           string   `json:"password"`
-	FromEmail          string   `json:"from_email"`
-	ToEmails           []string `json:"to_emails"`
-	UseTLS             bool     `json:"use_tls"`
-	SendWeekly         bool     `json:"send_weekly"`
-	SendMonthly        bool     `json:"send_monthly"`
-	AlertEnabled       bool     `json:"alert_enabled"`
-	AlertToEmails      []string `json:"alert_to_emails"`
-	AlertCooldownSec   int      `json:"alert_cooldown_sec"`
-	AlertMaxPerHour    int      `json:"alert_max_per_hour"`
-	AlertOnMalware     bool     `json:"alert_on_malware"`
-	AlertOnAutoBan     bool     `json:"alert_on_auto_ban"`
-	AlertOnSSHBrute    bool     `json:"alert_on_ssh_brute"`
-	AlertOnUptimeTamper bool    `json:"alert_on_uptime_tamper"`
-	AlertOnSSLExpiry   bool     `json:"alert_on_ssl_expiry"`
+	Enabled             bool     `json:"enabled"`
+	Host                string   `json:"host"`
+	Port                int      `json:"port"`
+	Username            string   `json:"username"`
+	Password            string   `json:"password"`
+	FromEmail           string   `json:"from_email"`
+	ToEmails            []string `json:"to_emails"`
+	UseTLS              bool     `json:"use_tls"`
+	SendWeekly          bool     `json:"send_weekly"`
+	SendMonthly         bool     `json:"send_monthly"`
+	AlertEnabled        bool     `json:"alert_enabled"`
+	AlertToEmails       []string `json:"alert_to_emails"`
+	AlertCooldownSec    int      `json:"alert_cooldown_sec"`
+	AlertMaxPerHour     int      `json:"alert_max_per_hour"`
+	AlertOnMalware      bool     `json:"alert_on_malware"`
+	AlertOnAutoBan      bool     `json:"alert_on_auto_ban"`
+	AlertOnSSHBrute     bool     `json:"alert_on_ssh_brute"`
+	AlertOnUptimeTamper bool     `json:"alert_on_uptime_tamper"`
+	AlertOnSSLExpiry    bool     `json:"alert_on_ssl_expiry"`
 }
 
 // NodeInfo represents a monitored server node.
@@ -382,63 +395,64 @@ type Site struct {
 
 // LogEntry represents a parsed and enriched HTTP access log record.
 type LogEntry struct {
-	ID            int64   `json:"id"`
-	NodeID        string  `json:"node_id"`
-	SiteID        string  `json:"site_id"`
-	SiteName      string  `json:"site_name,omitempty"`
-	Timestamp     int64   `json:"timestamp"`
-	TimestampMs   int64   `json:"timestamp_ms"`
-	RemoteIP      string  `json:"remote_ip"`
-	RemotePort    int     `json:"remote_port"`
-	XForwardedFor string  `json:"x_forwarded_for"`
-	DirectIP      string  `json:"direct_ip"`
-	Host          string  `json:"host"`
-	Method        string  `json:"method"`
-	URI           string  `json:"uri"`
-	Path          string  `json:"path"`
-	Protocol      string  `json:"protocol"`
-	Status        int     `json:"status"`
-	BytesSent     int64   `json:"bytes_sent"`
-	RequestTimeMs float64 `json:"request_time_ms"`
-	Referer       string  `json:"referer"`
-	UserAgent     string  `json:"user_agent"`
-	PostBody      string  `json:"post_body,omitempty"`
-	HasPostBody   bool    `json:"has_post_body"`
-	Country       string  `json:"country"`
-	Province      string  `json:"province"`
-	City          string  `json:"city"`
-	ISP           string  `json:"isp"`
+	ID             int64   `json:"id"`
+	NodeID         string  `json:"node_id"`
+	SiteID         string  `json:"site_id"`
+	SiteName       string  `json:"site_name,omitempty"`
+	Timestamp      int64   `json:"timestamp"`
+	TimestampMs    int64   `json:"timestamp_ms"`
+	RemoteIP       string  `json:"remote_ip"`
+	RemotePort     int     `json:"remote_port"`
+	XForwardedFor  string  `json:"x_forwarded_for"`
+	DirectIP       string  `json:"direct_ip"`
+	Host           string  `json:"host"`
+	Method         string  `json:"method"`
+	URI            string  `json:"uri"`
+	Path           string  `json:"path"`
+	Protocol       string  `json:"protocol"`
+	Status         int     `json:"status"`
+	BytesSent      int64   `json:"bytes_sent"`
+	RequestTimeMs  float64 `json:"request_time_ms"`
+	Referer        string  `json:"referer"`
+	UserAgent      string  `json:"user_agent"`
+	PostBody       string  `json:"post_body,omitempty"`
+	HasPostBody    bool    `json:"has_post_body"`
+	Country        string  `json:"country"`
+	Province       string  `json:"province"`
+	City           string  `json:"city"`
+	ISP            string  `json:"isp"`
 	SpiderName     string  `json:"spider_name"`
 	SpiderLabel    string  `json:"spider_label"`
 	SpiderVerified int     `json:"spider_verified"` // 1 = verified true spider, -1 = spoofed fake spider, 0 = normal/unverified
 	DeviceType     string  `json:"device_type"`
-	OS            string  `json:"os"`
-	Browser       string  `json:"browser"`
-	IsPV          bool    `json:"is_pv"`
-	UVHash        uint64  `json:"-"`
+	OS             string  `json:"os"`
+	Browser        string  `json:"browser"`
+	IsPV           bool    `json:"is_pv"`
+	IsLocalSelf    bool    `json:"is_local_self,omitempty"`
+	UVHash         uint64  `json:"-"`
 }
 
 // OverviewStats holds top-level dashboard KPI metrics.
 type OverviewStats struct {
-	Requests        int64            `json:"requests"`
-	PV              int64            `json:"pv"`
-	UV              int64            `json:"uv"`
-	IPCount         int64            `json:"ip_count"`
-	BytesSent       int64            `json:"bytes_sent"`
-	Error4xx        int64            `json:"error_4xx"`
-	Error5xx        int64            `json:"error_5xx"`
-	SpiderRequests  int64            `json:"spider_requests"`
-	AvgLatencyMs    float64          `json:"avg_latency_ms"`
-	RealtimeQPS     float64          `json:"realtime_qps"`
-	RealtimeBPS     float64          `json:"realtime_bps"`
-	PrevRequests    int64            `json:"prev_requests"`
-	PrevPV          int64            `json:"prev_pv"`
-	PrevUV          int64            `json:"prev_uv"`
-	PrevIPCount     int64            `json:"prev_ip_count"`
-	PrevBytesSent   int64            `json:"prev_bytes_sent"`
-	StatusBreakdown map[string]int64 `json:"status_breakdown"`
-	Trend           []TrendPoint     `json:"trend"`
-	PrevTrend       []TrendPoint     `json:"prev_trend,omitempty"`
+	Requests        int64                `json:"requests"`
+	PV              int64                `json:"pv"`
+	UV              int64                `json:"uv"`
+	IPCount         int64                `json:"ip_count"`
+	BytesSent       int64                `json:"bytes_sent"`
+	Error4xx        int64                `json:"error_4xx"`
+	Error5xx        int64                `json:"error_5xx"`
+	SpiderRequests  int64                `json:"spider_requests"`
+	AvgLatencyMs    float64              `json:"avg_latency_ms"`
+	RealtimeQPS     float64              `json:"realtime_qps"`
+	RealtimeBPS     float64              `json:"realtime_bps"`
+	PrevRequests    int64                `json:"prev_requests"`
+	PrevPV          int64                `json:"prev_pv"`
+	PrevUV          int64                `json:"prev_uv"`
+	PrevIPCount     int64                `json:"prev_ip_count"`
+	PrevBytesSent   int64                `json:"prev_bytes_sent"`
+	StatusBreakdown map[string]int64     `json:"status_breakdown"`
+	Trend           []TrendPoint         `json:"trend"`
+	PrevTrend       []TrendPoint         `json:"prev_trend,omitempty"`
 	TopProvinces    []GeoStat            `json:"top_provinces"`
 	TopCountries    []GeoStat            `json:"top_countries"`
 	HostMetrics     *HostResourceMetrics `json:"host_metrics,omitempty"`
@@ -483,16 +497,16 @@ type FakeSpiderRecord struct {
 }
 
 type SiteHealthStatus struct {
-	SiteID          string  `json:"site_id"`
-	SiteName        string  `json:"site_name"`
-	ProbeURL        string  `json:"probe_url"`
-	Reachable       bool    `json:"reachable"`
-	StatusCode      int     `json:"status_code"`
-	LatencyMs       float64 `json:"latency_ms"`
-	TamperDetected  bool    `json:"tamper_detected"`
-	TamperKeyword   string  `json:"tamper_keyword,omitempty"`
-	Error           string  `json:"error,omitempty"`
-	CheckedAt       int64   `json:"checked_at"`
+	SiteID         string  `json:"site_id"`
+	SiteName       string  `json:"site_name"`
+	ProbeURL       string  `json:"probe_url"`
+	Reachable      bool    `json:"reachable"`
+	StatusCode     int     `json:"status_code"`
+	LatencyMs      float64 `json:"latency_ms"`
+	TamperDetected bool    `json:"tamper_detected"`
+	TamperKeyword  string  `json:"tamper_keyword,omitempty"`
+	Error          string  `json:"error,omitempty"`
+	CheckedAt      int64   `json:"checked_at"`
 }
 
 type HostResourceMetrics struct {
@@ -534,19 +548,20 @@ type GeoStat struct {
 }
 
 type IPStat struct {
-	IP         string  `json:"ip"`
-	Country    string  `json:"country"`
-	Province   string  `json:"province"`
-	City       string  `json:"city"`
-	ISP        string  `json:"isp"`
-	Requests   int64   `json:"requests"`
-	PV         int64   `json:"pv"`
-	BytesSent  int64   `json:"bytes_sent"`
-	ErrorCount int64   `json:"error_count"`
-	SpiderName string  `json:"spider_name"`
-	LastSeen   int64   `json:"last_seen"`
-	IsBlocked  bool    `json:"is_blocked"`
-	Percentage float64 `json:"percentage"`
+	IP          string  `json:"ip"`
+	Country     string  `json:"country"`
+	Province    string  `json:"province"`
+	City        string  `json:"city"`
+	ISP         string  `json:"isp"`
+	Requests    int64   `json:"requests"`
+	PV          int64   `json:"pv"`
+	BytesSent   int64   `json:"bytes_sent"`
+	ErrorCount  int64   `json:"error_count"`
+	SpiderName  string  `json:"spider_name"`
+	LastSeen    int64   `json:"last_seen"`
+	IsBlocked   bool    `json:"is_blocked"`
+	IsLocalSelf bool    `json:"is_local_self"`
+	Percentage  float64 `json:"percentage"`
 }
 
 type URIStat struct {
@@ -576,8 +591,21 @@ type LogQueryFilter struct {
 	Referer      string  `json:"referer"`
 	MinLatencyMs float64 `json:"min_latency_ms"`
 	OnlyPostBody bool    `json:"only_post_body"`
+	Location     string  `json:"location"`
+	ShowLocal    bool    `json:"show_local"`
 	Page         int     `json:"page"`
 	PageSize     int     `json:"page_size"`
+}
+
+// IPQueryFilter configures multi-dimensional filtering for Top IPs & Geo queries.
+type IPQueryFilter struct {
+	SortBy    string
+	SearchIP  string
+	Location  string
+	ISP       string
+	Role      string // "all" | "human" | "spider" | "blocked"
+	ShowLocal bool
+	Limit     int
 }
 
 type BlockedIP struct {
@@ -588,6 +616,34 @@ type BlockedIP struct {
 	CreatedAt int64  `json:"created_at"`
 	ExpiresAt int64  `json:"expires_at"`
 	CreatedBy string `json:"created_by"`
+}
+
+// BanHistoryRecord preserves the full lifecycle of every automatic or manual IP ban.
+type BanHistoryRecord struct {
+	ID            int64  `json:"id"`
+	IP            string `json:"ip"`
+	Country       string `json:"country"`
+	Province      string `json:"province"`
+	City          string `json:"city"`
+	ISP           string `json:"isp"`
+	SourceType    string `json:"source_type"` // "score_auto"|"cc_flood"|"ssh_brute"|"geo_block"|"brute_scan"|"custom_rule"|"manual"
+	Reason        string `json:"reason"`
+	SiteID        string `json:"site_id"`
+	Backend       string `json:"backend"`
+	StrikeCount   int    `json:"strike_count"`
+	TotalBanCount int    `json:"total_ban_count"`
+	CreatedAt     int64  `json:"created_at"`
+	ExpiresAt     int64  `json:"expires_at"`
+	UnblockedAt   int64  `json:"unblocked_at"`
+	Status        string `json:"status"` // "active"|"expired"|"manual_unblock"|"whitelist_unblock"
+	UnblockNote   string `json:"unblock_note"`
+}
+
+// SystemChangeLedger records every host-level modification Trace made so uninstall can restore cleanly.
+type SystemChangeLedger struct {
+	OpenedFirewallPorts []string `json:"opened_firewall_ports"`
+	WebConfFiles        []string `json:"web_conf_files"`
+	PrevTCPSynCookies   string   `json:"prev_tcp_syncookies,omitempty"`
 }
 
 type ErrorLogLine struct {

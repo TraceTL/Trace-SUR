@@ -266,10 +266,18 @@ sleep 1.5
 echo -e "${GREEN}[4/4] 正在检测系统防火墙面板端口放行状态...${NC}"
 ACTUAL_PORT="${PANEL_PORT}"
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
-  ufw allow "${ACTUAL_PORT}/tcp" >/dev/null 2>&1 || true
+  if ! ufw status | grep -qw "${ACTUAL_PORT}/tcp" && ufw allow "${ACTUAL_PORT}/tcp" >/dev/null; then
+    "${INSTALL_DIR}/trace" record-fw-port "ufw:${ACTUAL_PORT}/tcp"
+  fi
 elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
-  firewall-cmd --permanent --add-port="${ACTUAL_PORT}/tcp" >/dev/null 2>&1 || true
-  firewall-cmd --reload >/dev/null 2>&1 || true
+  for scope in runtime permanent; do
+    rule_args=()
+    if [[ "${scope}" == "permanent" ]]; then rule_args+=(--permanent); fi
+    if ! firewall-cmd "${rule_args[@]}" --query-port="${ACTUAL_PORT}/tcp" >/dev/null 2>&1 &&
+       firewall-cmd "${rule_args[@]}" --add-port="${ACTUAL_PORT}/tcp" >/dev/null; then
+      "${INSTALL_DIR}/trace" record-fw-port "firewalld-${scope}:${ACTUAL_PORT}/tcp"
+    fi
+  done
 fi
 
 echo ""

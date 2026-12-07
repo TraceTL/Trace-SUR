@@ -66,8 +66,9 @@ func computeEntranceToken(entrance, secret string) string {
 }
 
 type loginRateLimiter struct {
-	mu       sync.Mutex
-	attempts map[string]*attemptRecord
+	mu             sync.Mutex
+	attempts       map[string]*attemptRecord
+	entranceMisses map[string]*entranceWindow
 }
 
 type attemptRecord struct {
@@ -75,9 +76,15 @@ type attemptRecord struct {
 	lockedTo int64
 }
 
+type entranceWindow struct {
+	winID  int64
+	misses int
+}
+
 func newLoginRateLimiter() *loginRateLimiter {
 	return &loginRateLimiter{
-		attempts: make(map[string]*attemptRecord),
+		attempts:       make(map[string]*attemptRecord),
+		entranceMisses: make(map[string]*entranceWindow),
 	}
 }
 
@@ -114,6 +121,38 @@ func (l *loginRateLimiter) reset(ip string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(l.attempts, ip)
+	delete(l.entranceMisses, ip)
+}
+
+// recordEntranceMiss rate-limits brute-force scanning of the panel security entrance path:
+// >= 15 invalid path misses in 60s from a non-loopback IP locks the caller for 15 minutes (HTTP 429).
+func (l *loginRateLimiter) recordEntranceMiss(ip string) (justLocked bool) {
+	if p := net.ParseIP(ip); p != nil && p.IsLoopback() {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.entranceMisses) > 20000 {
+		l.entranceMisses = make(map[string]*entranceWindow)
+	}
+	winID := time.Now().Unix() / 60
+	w := l.entranceMisses[ip]
+	if w == nil || w.winID != winID {
+		w = &entranceWindow{winID: winID}
+		l.entranceMisses[ip] = w
+	}
+	w.misses++
+	if w.misses >= 15 {
+		rec := l.attempts[ip]
+		if rec == nil {
+			rec = &attemptRecord{}
+			l.attempts[ip] = rec
+		}
+		rec.lockedTo = time.Now().Add(15 * time.Minute).Unix()
+		w.misses = 0
+		return true
+	}
+	return false
 }
 
 func getRequestClientIP(r *http.Request) string {

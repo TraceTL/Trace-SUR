@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import type { EChartsOption } from 'echarts';
 import { Bot, Search, CheckCircle2, AlertOctagon, ShieldBan } from 'lucide-react';
 import { apiFetch, buildTimeQuery, formatBytes, formatNumber, formatUnixTime, GOOGLE_PALETTE, TimeRangeState } from '../api';
 import { EChartBox } from '../components/EChartBox';
@@ -22,9 +23,12 @@ export const SpidersPage: React.FC<{
     buckets: [],
     fake_ips: [],
   });
+  const [fakeSearch, setFakeSearch] = useState({ ip: '', location: '' });
+  const [fakeQuery, setFakeQuery] = useState(fakeSearch);
 
   useEffect(() => {
-    apiFetch(`/api/v1/spiders?${buildTimeQuery(timeRange)}&site_id=${encodeURIComponent(siteId)}`)
+    const params = new URLSearchParams({ fake_ip: fakeQuery.ip, fake_location: fakeQuery.location });
+    apiFetch(`/api/v1/spiders?${buildTimeQuery(timeRange)}&site_id=${encodeURIComponent(siteId)}&${params}`)
       .then((res) =>
         setData({
           items: res.items || [],
@@ -34,7 +38,7 @@ export const SpidersPage: React.FC<{
         })
       )
       .catch((e) => notify(e.message, true));
-  }, [siteId, timeRange, refreshTick]);
+  }, [siteId, timeRange, refreshTick, fakeQuery]);
 
   const totalCrawl = data.items.reduce((acc, s) => acc + (s.requests || 0), 0);
   const totalVerified = data.items.reduce((acc, s) => acc + (s.verified_requests || 0), 0);
@@ -43,7 +47,7 @@ export const SpidersPage: React.FC<{
   const total2xx = data.items.reduce((acc, s) => acc + (s.status_2xx || 0), 0);
   const okRate = totalCrawl > 0 ? ((total2xx * 100) / totalCrawl).toFixed(1) : '100.0';
 
-  const pieOption = useMemo(() => {
+  const pieOption = useMemo<EChartsOption>(() => {
     return {
       color: GOOGLE_PALETTE,
       tooltip: { trigger: 'item', backgroundColor: '#fff', borderColor: '#DADCE0' },
@@ -60,7 +64,7 @@ export const SpidersPage: React.FC<{
     };
   }, [data.items]);
 
-  const lineOption = useMemo(() => {
+  const lineOption = useMemo<EChartsOption>(() => {
     const topSpiders = data.items.slice(0, 6);
     return {
       color: GOOGLE_PALETTE,
@@ -231,6 +235,11 @@ export const SpidersPage: React.FC<{
               以下 IP 在 User-Agent 中冒充百度/Google/必应官方爬虫，但未能通过官方网段及反向 DNS 核验，可一键封禁其 80/443 访问（也可在全局防御设置开启「自动拦截假蜘蛛」）
             </p>
           </div>
+          <form className="flex flex-wrap items-end gap-2 text-xs" onSubmit={(e) => { e.preventDefault(); setFakeQuery({ ...fakeSearch }); }}>
+            <label>来源 IP<input className="g-input !py-1.5" value={fakeSearch.ip} onChange={(e) => setFakeSearch({ ...fakeSearch, ip: e.target.value })} /></label>
+            <label>归属地<input className="g-input !py-1.5" value={fakeSearch.location} onChange={(e) => setFakeSearch({ ...fakeSearch, location: e.target.value })} /></label>
+            <button type="submit" className="g-btn-secondary !text-xs">查询</button>
+          </form>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs tabular-nums">

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import type { EChartsOption } from 'echarts';
 import { AlertOctagon, ShieldBan, Search, FileWarning } from 'lucide-react';
 import { apiFetch, buildTimeQuery, formatNumber, TimeRangeState } from '../api';
 import { EChartBox } from '../components/EChartBox';
@@ -26,7 +27,7 @@ export const ErrorsPage: React.FC<{
     load();
   }, [siteId, timeRange, level, refreshTick]);
 
-  const chartOption = useMemo(() => {
+  const chartOption = useMemo<EChartsOption>(() => {
     const trend = data?.trend || [];
     return {
       tooltip: { trigger: 'axis', backgroundColor: '#fff', borderColor: '#DADCE0' },

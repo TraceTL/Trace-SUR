@@ -26,12 +26,17 @@ export const IPsPage: React.FC<{
     isps: [],
   });
   const [sortBy, setSortBy] = useState<'requests' | 'bytes' | 'errors'>('requests');
-  const [search, setSearch] = useState('');
+  const [query, setQuery] = useState({ search: '', location: '', isp: '' });
+  const [filters, setFilters] = useState(query);
+  const [role, setRole] = useState('all');
+  const [showLocal, setShowLocal] = useState(false);
   const [geoTab, setGeoTab] = useState<'provinces' | 'countries' | 'isps'>('provinces');
 
-  const loadData = () => {
-    const q = `${buildTimeQuery(timeRange)}&site_id=${encodeURIComponent(siteId)}&sort=${sortBy}&search=${encodeURIComponent(search)}`;
-    apiFetch(`/api/v1/ips?${q}`)
+  useEffect(() => {
+    const controller = new AbortController();
+    const q = new URLSearchParams(buildTimeQuery(timeRange));
+    Object.entries({ ...filters, site_id: siteId, sort: sortBy, role, show_local: String(showLocal) }).forEach(([key, value]) => q.set(key, value));
+    apiFetch(`/api/v1/ips?${q}`, { signal: controller.signal })
       .then((res) =>
         setData({
           items: res.items || [],
@@ -40,12 +45,9 @@ export const IPsPage: React.FC<{
           isps: res.isps || [],
         })
       )
-      .catch((e) => notify(e.message, true));
-  };
-
-  useEffect(() => {
-    loadData();
-  }, [siteId, timeRange, sortBy, refreshTick]);
+      .catch((e) => { if (!controller.signal.aborted) notify(e.message, true); });
+    return () => controller.abort();
+  }, [siteId, timeRange, sortBy, refreshTick, filters, role, showLocal]);
 
   const geoList = data[geoTab] || [];
   const maxGeo = geoList[0]?.requests || 1;
@@ -59,7 +61,7 @@ export const IPsPage: React.FC<{
             <MapPin className="w-4 h-4 text-gblue" />
             <h3 className="text-sm font-semibold text-gtext">离线 IP 归属地与网络运营商分布（ip2region 引擎）</h3>
           </div>
-          <SlidingTabs
+          <SlidingTabs<typeof geoTab>
             layoutId="ips-geo-tabs"
             size="xs"
             value={geoTab}
@@ -77,7 +79,14 @@ export const IPsPage: React.FC<{
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-x-6 gap-y-3">
             {geoList.slice(0, 12).map((g: any, idx: number) => (
-              <div key={g.name} className="text-xs tabular-nums">
+              <button type="button" key={g.name} className="min-h-11 rounded px-2 text-left text-xs tabular-nums hover:bg-gsurface"
+                aria-pressed={filters[geoTab === 'isps' ? 'isp' : 'location'] === g.name}
+                onClick={() => {
+                  const key = geoTab === 'isps' ? 'isp' : 'location';
+                  const value = filters[key] === g.name ? '' : g.name;
+                  setQuery({ ...query, [key]: value });
+                  setFilters({ ...filters, [key]: value });
+                }}>
                 <div className="flex justify-between mb-1">
                   <span className="font-medium text-gtext">
                     {idx + 1}. {g.name}
@@ -95,7 +104,7 @@ export const IPsPage: React.FC<{
                     }}
                   />
                 </div>
-              </div>
+              </button>
             ))}
           </div>
         )}
@@ -104,7 +113,7 @@ export const IPsPage: React.FC<{
       {/* Top IP Table */}
       <div className="g-card overflow-hidden">
         <div className="p-4 border-b border-gdivider flex flex-wrap items-center justify-between gap-3">
-          <SlidingTabs
+          <SlidingTabs<typeof sortBy>
             layoutId="ips-sort-tabs"
             value={sortBy}
             onChange={setSortBy}
@@ -115,24 +124,22 @@ export const IPsPage: React.FC<{
             ]}
           />
 
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              loadData();
-            }}
-            className="flex items-center gap-2"
-          >
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索来源 IP..."
-              className="g-input !w-52 !py-1.5 font-mono text-xs"
-            />
+          <form onSubmit={(e) => { e.preventDefault(); setFilters({ ...query }); }} className="flex flex-wrap items-end gap-2 text-xs">
+            <label>来源 IP<input value={query.search} onChange={(e) => setQuery({ ...query, search: e.target.value })} className="g-input !w-36 !py-1.5" /></label>
+            <label>归属地<input value={query.location} onChange={(e) => setQuery({ ...query, location: e.target.value })} className="g-input !w-36 !py-1.5" /></label>
+            <label>运营商<input value={query.isp} onChange={(e) => setQuery({ ...query, isp: e.target.value })} className="g-input !w-36 !py-1.5" /></label>
+            <label>身份<select value={role} onChange={(e) => setRole(e.target.value)} className="g-input !py-1.5">
+              <option value="all">全部</option><option value="human">非蜘蛛访客</option><option value="spider">蜘蛛</option><option value="blocked">已封禁</option>
+            </select></label>
             <button type="submit" className="g-btn-secondary !py-1.5 !px-3.5 !text-xs">
               <Search className="w-3.5 h-3.5" />
               查询
             </button>
           </form>
+          <label className="inline-flex min-h-11 items-center gap-2 text-xs">
+            <input type="checkbox" checked={showLocal} onChange={(e) => setShowLocal(e.target.checked)} />
+            临时显示本机 / 内网请求
+          </label>
         </div>
 
         <div className="overflow-x-auto">
@@ -164,6 +171,7 @@ export const IPsPage: React.FC<{
                   <td className="py-3 px-4">
                     <div className="flex items-center gap-2">
                       <span className="font-mono font-semibold text-gtext">{item.ip}</span>
+                      {item.is_local_self && <span className="g-chip">本机 / 内网 IP</span>}
                       {item.spider_name && (
                         <span className="px-2 py-0.5 rounded-full bg-gblue-tint text-gblue text-[10px] font-medium">
                           {item.spider_name}
@@ -195,7 +203,7 @@ export const IPsPage: React.FC<{
                       >
                         访问轨迹
                       </button>
-                      {!item.is_blocked && (
+                      {!item.is_blocked && !item.is_local_self && (
                         <button
                           onClick={() => onBlockIP(item.ip)}
                           className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-gred-tint text-gred hover:bg-gred hover:text-white transition font-medium"

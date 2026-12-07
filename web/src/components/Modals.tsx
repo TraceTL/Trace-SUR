@@ -214,7 +214,7 @@ export const SnippetModal: React.FC<{
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <SlidingTabs
+            <SlidingTabs<typeof tab>
               layoutId="snippet-mode-tabs"
               value={tab}
               onChange={setTab}
@@ -378,13 +378,13 @@ export const LogDetailDrawer: React.FC<{
                     </span>
                   </div>
                 </div>
-                <button
+                {entry.is_local_self ? <span className="g-chip">本机 / 内网 IP</span> : <button
                   onClick={() => onBlockIP(entry.remote_ip)}
                   className="g-btn-secondary !border-gred/40 !text-gred hover:!bg-gred-tint !py-1.5 !px-3 !text-xs"
                 >
                   <ShieldBan className="w-3.5 h-3.5" />
                   封禁此 IP
-                </button>
+                </button>}
               </div>
 
               <div className="grid grid-cols-2 gap-3 text-xs">

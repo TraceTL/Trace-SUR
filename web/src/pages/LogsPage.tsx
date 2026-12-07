@@ -47,6 +47,9 @@ export const LogsPage: React.FC<{
   const [referer, setReferer] = useState(presetFilter?.referer || '');
   const [minLatency, setMinLatency] = useState('');
   const [onlyPost, setOnlyPost] = useState(false);
+  const [location, setLocation] = useState('');
+  const [showLocal, setShowLocal] = useState(false);
+  const [resetTick, setResetTick] = useState(0);
 
   const [page, setPage] = useState(1);
   const [pageSize] = useState(50);
@@ -82,6 +85,8 @@ export const LogsPage: React.FC<{
     if (referer.trim()) params.set('referer', referer.trim());
     if (minLatency.trim()) params.set('min_latency', minLatency.trim());
     if (onlyPost) params.set('only_post', 'true');
+    if (location.trim()) params.set('location', location.trim());
+    if (showLocal) params.set('show_local', 'true');
     return params.toString();
   };
 
@@ -98,7 +103,7 @@ export const LogsPage: React.FC<{
 
   useEffect(() => {
     fetchLogs(page);
-  }, [siteId, timeRange, page, onlyPost, spider, method, refreshTick]);
+  }, [siteId, timeRange, page, onlyPost, spider, method, refreshTick, showLocal, resetTick]);
 
   const resetFilters = () => {
     setIp('');
@@ -111,8 +116,10 @@ export const LogsPage: React.FC<{
     setReferer('');
     setMinLatency('');
     setOnlyPost(false);
+    setLocation('');
+    setShowLocal(false);
     setPage(1);
-    setTimeout(() => fetchLogs(1), 0);
+    setResetTick((tick) => tick + 1);
   };
 
   const handleExportCSV = () => {
@@ -189,6 +196,9 @@ export const LogsPage: React.FC<{
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <label className="block text-gmuted">来源归属地
+            <input value={location} onChange={(e) => setLocation(e.target.value)} placeholder="国家或省份" className="g-input mt-1 !py-1.5" />
+          </label>
           <div>
             <label className="block text-gmuted mb-1">访问域名 (Host)</label>
             <input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="www.example.com" className="g-input !py-1.5 font-mono" />
@@ -204,7 +214,11 @@ export const LogsPage: React.FC<{
         </div>
 
         <div className="pt-1 flex flex-wrap items-center justify-between gap-3 border-t border-gdivider">
-          <div className="flex items-center gap-4 text-xs pt-2">
+          <div className="flex flex-wrap items-center gap-4 text-xs pt-2">
+            <label className="inline-flex min-h-11 items-center gap-2">
+              <input type="checkbox" checked={showLocal} onChange={(e) => { setShowLocal(e.target.checked); setPage(1); }} />
+              临时显示本机 / 内网请求
+            </label>
             <label className="inline-flex items-center gap-2 cursor-pointer font-medium text-gtext select-none">
               <input
                 type="checkbox"
@@ -271,6 +285,7 @@ export const LogsPage: React.FC<{
                   <td className="py-2.5 px-4 text-gmuted whitespace-nowrap">{formatUnixTime(row.timestamp)}</td>
                   <td className="py-2.5 px-3 font-mono whitespace-nowrap">
                     <span className="font-semibold text-gtext">{row.remote_ip}</span>
+                    {row.is_local_self && <span className="ml-2 g-chip">本机 / 内网 IP</span>}
                     {row.remote_port > 0 && <span className="text-gmuted">:{row.remote_port}</span>}
                   </td>
                   <td className="py-2.5 px-3 text-gmuted whitespace-nowrap">
@@ -324,13 +339,14 @@ export const LogsPage: React.FC<{
                         <Eye className="w-3.5 h-3.5" />
                         详情
                       </button>
-                      <button
+                      {!row.is_local_self && <button
                         onClick={() => onBlockIP(row.remote_ip)}
                         title="拉黑该 IP"
+                        aria-label={`拉黑 ${row.remote_ip}`}
                         className="text-gmuted hover:text-gred"
                       >
                         <ShieldBan className="w-3.5 h-3.5" />
-                      </button>
+                      </button>}
                     </div>
                   </td>
                 </tr>

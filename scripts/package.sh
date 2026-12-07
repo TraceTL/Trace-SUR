@@ -19,11 +19,13 @@ for ARCH in amd64 arm64; do
   STAGE="dist/trace-linux-${ARCH}"
   mkdir -p "${STAGE}"
   CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -ldflags="-s -w" -o "${STAGE}/trace" ./cmd/trace
-  cp scripts/install.sh "${STAGE}/install.sh"
-  chmod +x "${STAGE}/trace" "${STAGE}/install.sh"
+  cp scripts/install.sh scripts/uninstall.sh "${STAGE}/"
+  chmod +x "${STAGE}/trace" "${STAGE}/install.sh" "${STAGE}/uninstall.sh"
   tar -czf "dist/trace-linux-${ARCH}.tar.gz" -C dist "trace-linux-${ARCH}"
   rm -rf "${STAGE}"
   echo "    已生成: dist/trace-linux-${ARCH}.tar.gz"
 done
+
+(cd dist && sha256sum trace-linux-*.tar.gz > SHA256SUMS)
 
 echo "==> [3/3] 打包完成！可将 dist/trace-linux-amd64.tar.gz 上传服务器一键安装。"

@@ -2,10 +2,14 @@ package storage
 
 import (
 	"crypto/sha1"
+	"database/sql"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,6 +72,15 @@ func (e *Engine) AddWhitelistEntry(wType, val, remark, source string) (*model.Wh
 	}
 	if wType != "ip" && wType != "uri" {
 		wType = "ip"
+	}
+	if wType == "ip" {
+		if ip := net.ParseIP(val); ip != nil {
+			val = ip.String()
+		} else if _, network, err := net.ParseCIDR(val); err == nil {
+			val = network.String()
+		} else {
+			return nil, fmt.Errorf("无效的 IP 地址或 CIDR 网段")
+		}
 	}
 	if remark == "" {
 		remark = "手动添加豁免白名单"
@@ -248,6 +261,10 @@ func (e *Engine) RecordSecurityEvent(ev model.SecurityEvent) error {
 }
 
 func (e *Engine) ListSecurityEvents(siteID, category, severity, searchIP string, startTS, endTS int64, page, pageSize int) ([]model.SecurityEvent, int64, error) {
+	return e.ListSecurityEventsFiltered(siteID, category, severity, searchIP, "", "", startTS, endTS, page, pageSize)
+}
+
+func (e *Engine) ListSecurityEventsFiltered(siteID, category, severity, searchIP, location, banStatus string, startTS, endTS int64, page, pageSize int) ([]model.SecurityEvent, int64, error) {
 	if page <= 0 {
 		page = 1
 	}
@@ -266,8 +283,8 @@ func (e *Engine) ListSecurityEvents(siteID, category, severity, searchIP string,
 		args = append(args, endTS)
 	}
 	if siteID != "" && siteID != "all" {
-		conds = append(conds, "(site_id = ? OR site_id = 'host')")
-		args = append(args, siteID)
+		conds = append(conds, "("+siteHistoryPredicate+" OR site_id = 'host')")
+		args = append(args, siteID, siteID)
 	}
 	if category != "" && category != "all" {
 		conds = append(conds, "category = ?")
@@ -277,9 +294,20 @@ func (e *Engine) ListSecurityEvents(siteID, category, severity, searchIP string,
 		conds = append(conds, "severity = ?")
 		args = append(args, severity)
 	}
-	if searchIP != "" {
+	if strings.TrimSpace(searchIP) != "" {
 		conds = append(conds, "source_ip LIKE ?")
-		args = append(args, "%"+searchIP+"%")
+		args = append(args, "%"+strings.TrimSpace(searchIP)+"%")
+	}
+	if loc := strings.TrimSpace(location); loc != "" {
+		conds = append(conds, "(country LIKE ? OR province LIKE ? OR city LIKE ? OR isp LIKE ?)")
+		pat := "%" + loc + "%"
+		args = append(args, pat, pat, pat, pat)
+	}
+	switch strings.ToLower(strings.TrimSpace(banStatus)) {
+	case "banned":
+		conds = append(conds, "auto_banned = 1")
+	case "alert_only":
+		conds = append(conds, "auto_banned = 0")
 	}
 
 	where := "1=1"
@@ -365,11 +393,11 @@ func (e *Engine) GetSecurityEventForensics(eventID int64) (map[string]any, error
 	blockedSet := e.GetBlockedIPSet()
 
 	return map[string]any{
-		"event":            ev,
-		"related_logs":     relatedLogs,
-		"ip_whitelisted":   wlID != "",
-		"uri_whitelisted":  uriWlID != "",
-		"is_blocked_now":   blockedSet[ev.SourceIP],
+		"event":           ev,
+		"related_logs":    relatedLogs,
+		"ip_whitelisted":  wlID != "",
+		"uri_whitelisted": uriWlID != "",
+		"is_blocked_now":  blockedSet[ev.SourceIP],
 	}, nil
 }
 
@@ -385,8 +413,8 @@ func (e *Engine) GetAttackPosture(siteID string, startTS, endTS int64) map[strin
 		args = append(args, endTS)
 	}
 	if siteID != "" && siteID != "all" {
-		conds = append(conds, "(site_id = ? OR site_id = 'host')")
-		args = append(args, siteID)
+		conds = append(conds, "("+siteHistoryPredicate+" OR site_id = 'host')")
+		args = append(args, siteID, siteID)
 	}
 	where := "1=1"
 	if len(conds) > 0 {
@@ -542,17 +570,30 @@ func (e *Engine) IsIPWhitelisted(targetIP string) bool {
 
 // GetFakeSpiderIPs returns top IPs spoofing search engine spider User-Agents without matching official CIDRs/FCrDNS.
 func (e *Engine) GetFakeSpiderIPs(nodeID, siteID string, startTS, endTS int64, limit int) []model.FakeSpiderRecord {
+	return e.GetFakeSpiderIPsFiltered(nodeID, siteID, startTS, endTS, "", "", limit)
+}
+
+func (e *Engine) GetFakeSpiderIPsFiltered(nodeID, siteID string, startTS, endTS int64, ip, location string, limit int) []model.FakeSpiderRecord {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 	whereClause, baseArgs := buildSiteWhere(nodeID, siteID)
 	sDay, eDay := dayRangeStrings(startTS, endTS)
+	args := append([]any{}, baseArgs...)
+	if ip = strings.TrimSpace(ip); ip != "" {
+		whereClause += " AND ip LIKE ?"
+		args = append(args, "%"+ip+"%")
+	}
+	if location = strings.TrimSpace(location); location != "" {
+		whereClause += " AND (country LIKE ? OR province LIKE ?)"
+		args = append(args, "%"+location+"%", "%"+location+"%")
+	}
 	q := fmt.Sprintf(`
 		SELECT ip, MAX(claimed_name), MAX(country), MAX(province), MAX(isp), SUM(requests), MAX(last_seen)
 		FROM daily_fake_spiders
 		WHERE %s AND day_str >= ? AND day_str <= ?
 		GROUP BY ip ORDER BY SUM(requests) DESC LIMIT ?`, whereClause)
-	args := append(append([]any{}, baseArgs...), sDay, eDay, limit)
+	args = append(args, sDay, eDay, limit)
 	rows, err := e.statsDB.Query(q, args...)
 	if err != nil {
 		return []model.FakeSpiderRecord{}
@@ -576,17 +617,34 @@ func (e *Engine) GetFakeSpiderIPs(nodeID, siteID string, startTS, endTS int64, l
 
 // GetRefererStats returns traffic source domains & flags external static-asset bandwidth hotlinkers.
 func (e *Engine) GetRefererStats(nodeID, siteID string, startTS, endTS int64, limit int) []model.RefererStat {
+	return e.GetRefererStatsFiltered(nodeID, siteID, startTS, endTS, "", "", limit)
+}
+
+// GetRefererStatsFiltered filters referer domains by channel category (or "hotlink") and domain search keyword.
+func (e *Engine) GetRefererStatsFiltered(nodeID, siteID string, startTS, endTS int64, category, search string, limit int) []model.RefererStat {
 	if limit <= 0 || limit > 200 {
 		limit = 80
 	}
+	cat := strings.ToLower(strings.TrimSpace(category))
+	searchLow := strings.ToLower(strings.TrimSpace(search))
 	whereClause, baseArgs := buildSiteWhere(nodeID, siteID)
 	sDay, eDay := dayRangeStrings(startTS, endTS)
+	args := append(baseArgs, sDay, eDay)
+	searchClause := ""
+	if searchLow != "" {
+		searchClause = " AND instr(lower(ref_domain), ?) > 0"
+		args = append(args, searchLow)
+	}
+	limitClause := ""
+	if cat == "" || cat == "all" {
+		limitClause = " LIMIT ?"
+		args = append(args, limit)
+	}
 	q := fmt.Sprintf(`
 		SELECT ref_domain, SUM(requests), SUM(bytes_sent), SUM(static_requests), SUM(static_bytes)
 		FROM daily_referer_stats
-		WHERE %s AND day_str >= ? AND day_str <= ?
-		GROUP BY ref_domain ORDER BY SUM(bytes_sent) DESC, SUM(requests) DESC LIMIT ?`, whereClause)
-	args := append(append([]any{}, baseArgs...), sDay, eDay, limit)
+		WHERE %s AND day_str >= ? AND day_str <= ?%s
+		GROUP BY ref_domain ORDER BY SUM(bytes_sent) DESC, SUM(requests) DESC%s`, whereClause, searchClause, limitClause)
 	rows, err := e.statsDB.Query(q, args...)
 	if err != nil {
 		return []model.RefererStat{}
@@ -609,13 +667,28 @@ func (e *Engine) GetRefererStats(nodeID, siteID string, startTS, endTS int64, li
 	for rows.Next() {
 		var st model.RefererStat
 		if rows.Scan(&st.Domain, &st.Requests, &st.BytesSent, &st.StaticRequests, &st.StaticBytes) == nil {
-			totalReq += st.Requests
 			st.Category = classifyRefererDomain(st.Domain, ownDomains)
 			if st.Category == "external" && st.Requests >= 5 && st.StaticBytes > 0 &&
 				(float64(st.StaticRequests)/float64(st.Requests) >= 0.7 || float64(st.StaticBytes)/float64(maxInt64(1, st.BytesSent)) >= 0.75) {
 				st.IsHotlinkSuspect = true
 			}
+			if searchLow != "" && !strings.Contains(strings.ToLower(st.Domain), searchLow) {
+				continue
+			}
+			if cat != "" && cat != "all" {
+				if cat == "hotlink" {
+					if !st.IsHotlinkSuspect {
+						continue
+					}
+				} else if st.Category != cat {
+					continue
+				}
+			}
+			totalReq += st.Requests
 			list = append(list, st)
+			if len(list) >= limit {
+				break
+			}
 		}
 	}
 	for i := range list {
@@ -878,6 +951,12 @@ func (e *Engine) DeleteQuarantineRecord(id string) error {
 	return err
 }
 
+func (e *Engine) HasQuarantinedFiles() (bool, error) {
+	var exists bool
+	err := e.statsDB.QueryRow(`SELECT EXISTS(SELECT 1 FROM quarantine_files WHERE status = 'quarantined')`).Scan(&exists)
+	return exists, err
+}
+
 func (e *Engine) ListQuarantineRecords() []model.QuarantineRecord {
 	rows, err := e.statsDB.Query(`SELECT id, orig_path, vault_path, sha256, file_mode, size_bytes, rule_name, severity, snippet, quarantined_at, status, auto_action FROM quarantine_files ORDER BY quarantined_at DESC LIMIT 200`)
 	if err != nil {
@@ -972,4 +1051,226 @@ func (e *Engine) IsFileWhitelisted(cleanPath, sha256Hex string) bool {
 		}
 	}
 	return false
+}
+
+// ==================== Ban History Full-Lifecycle Ledger ====================
+
+func (e *Engine) SaveBan(block model.BlockedIP, rec model.BanHistoryRecord) error {
+	if rec.IP == "" {
+		return nil
+	}
+	if rec.CreatedAt <= 0 {
+		rec.CreatedAt = time.Now().Unix()
+	}
+	if rec.SourceType == "" {
+		rec.SourceType = "manual"
+	}
+	if rec.Status == "" {
+		rec.Status = "active"
+	}
+	tx, err := e.statsDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := saveBlockedIP(tx, block); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		UPDATE ban_history SET status = 'replaced', unblocked_at = ?, unblock_note = '已更新封禁'
+		WHERE ip = ? AND status = 'active'`, rec.CreatedAt, rec.IP); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`
+		INSERT INTO ban_history (
+			ip, country, province, city, isp, source_type, reason, site_id, backend,
+			strike_count, created_at, expires_at, unblocked_at, status, unblock_note
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		rec.IP, rec.Country, rec.Province, rec.City, rec.ISP,
+		rec.SourceType, rec.Reason, rec.SiteID, rec.Backend,
+		rec.StrikeCount, rec.CreatedAt, rec.ExpiresAt, rec.UnblockedAt, rec.Status, rec.UnblockNote,
+	)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (e *Engine) CloseBanHistory(ip, status, note string) error {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return nil
+	}
+	if status == "" {
+		status = "manual_unblock"
+	}
+	tx, err := e.statsDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM blocked_ips WHERE ip = ?`, ip); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`
+		UPDATE ban_history SET status = ?, unblocked_at = ?, unblock_note = ?
+		WHERE ip = ? AND status = 'active'`,
+		status, time.Now().Unix(), note, ip,
+	)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (e *Engine) ResetIPOffenseHistory(ip string) error {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return nil
+	}
+	tx, err := e.statsDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM ip_offense_history WHERE ip = ?`, ip); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM ssh_offense_history WHERE ip = ?`, ip); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (e *Engine) QueryBanHistory(status, sourceType, location, searchIP string, page, pageSize int) ([]model.BanHistoryRecord, int64, error) {
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 || pageSize > 200 {
+		pageSize = 50
+	}
+	where, args := banHistoryWhere(status, sourceType, location, searchIP)
+	var total int64
+	if err := e.statsDB.QueryRow("SELECT COUNT(*) FROM ban_history WHERE "+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	args = append(args, pageSize, int64(page-1)*int64(pageSize))
+	rows, err := e.queryBanHistoryRows(where, " LIMIT ? OFFSET ?", args)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := []model.BanHistoryRecord{}
+	for rows.Next() {
+		item, err := scanBanHistory(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, item)
+	}
+	return out, total, rows.Err()
+}
+
+func banHistoryWhere(status, sourceType, location, searchIP string) (string, []any) {
+	var conds []string
+	var args []any
+	if st := strings.TrimSpace(status); st != "" && st != "all" {
+		conds = append(conds, "status = ?")
+		args = append(args, st)
+	}
+	if src := strings.TrimSpace(sourceType); src != "" && src != "all" {
+		conds = append(conds, "source_type = ?")
+		args = append(args, src)
+	}
+	if loc := strings.TrimSpace(location); loc != "" {
+		conds = append(conds, "(country LIKE ? OR province LIKE ? OR city LIKE ? OR isp LIKE ?)")
+		pat := "%" + loc + "%"
+		args = append(args, pat, pat, pat, pat)
+	}
+	if q := strings.TrimSpace(searchIP); q != "" {
+		conds = append(conds, "(ip LIKE ? OR reason LIKE ?)")
+		pat := "%" + q + "%"
+		args = append(args, pat, pat)
+	}
+	where := "1=1"
+	if len(conds) > 0 {
+		where = strings.Join(conds, " AND ")
+	}
+
+	return where, args
+}
+
+func (e *Engine) queryBanHistoryRows(where, pagination string, args []any) (*sql.Rows, error) {
+	return e.statsDB.Query(fmt.Sprintf(`
+		SELECT id, ip, country, province, city, isp, source_type, reason, site_id, backend,
+		       strike_count, created_at, expires_at, unblocked_at, status, unblock_note,
+		       (SELECT COUNT(*) FROM ban_history b2 WHERE b2.ip = ban_history.ip) AS total_ban_count
+		FROM ban_history WHERE %s ORDER BY created_at DESC, id DESC%s`, where, pagination), args...)
+}
+
+func scanBanHistory(rows *sql.Rows) (model.BanHistoryRecord, error) {
+	var r model.BanHistoryRecord
+	err := rows.Scan(&r.ID, &r.IP, &r.Country, &r.Province, &r.City, &r.ISP,
+		&r.SourceType, &r.Reason, &r.SiteID, &r.Backend,
+		&r.StrikeCount, &r.CreatedAt, &r.ExpiresAt, &r.UnblockedAt, &r.Status, &r.UnblockNote, &r.TotalBanCount)
+	return r, err
+}
+
+func (e *Engine) ExportBanHistoryCSV(w io.Writer, status, sourceType, location, searchIP string) error {
+	where, args := banHistoryWhere(status, sourceType, location, searchIP)
+	rows, err := e.queryBanHistoryRows(where, "", args)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if _, err := w.Write([]byte{0xEF, 0xBB, 0xBF}); err != nil { // UTF-8 BOM for Excel
+		return err
+	}
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{"ID", "封禁IP", "国家", "省份", "城市", "运营商", "来源类型", "封禁原因", "执行驱动", "阶梯次数", "累计封禁次数", "封禁时间", "预计到期", "解封时间", "当前状态", "解封说明"})
+
+	safeCell := func(s string) string {
+		if trimmed := strings.TrimLeft(s, " \t\r\n"); trimmed != "" && strings.ContainsRune("=+-@", rune(trimmed[0])) {
+			return "'" + s
+		}
+		return s
+	}
+	fmtTS := func(ts int64) string {
+		if ts <= 0 {
+			return "-"
+		}
+		return time.Unix(ts, 0).Format("2006-01-02 15:04:05")
+	}
+
+	for rows.Next() {
+		r, err := scanBanHistory(rows)
+		if err != nil {
+			return err
+		}
+		if err := cw.Write([]string{
+			strconv.FormatInt(r.ID, 10),
+			safeCell(r.IP),
+			safeCell(r.Country),
+			safeCell(r.Province),
+			safeCell(r.City),
+			safeCell(r.ISP),
+			safeCell(r.SourceType),
+			safeCell(r.Reason),
+			safeCell(r.Backend),
+			strconv.Itoa(r.StrikeCount),
+			strconv.Itoa(r.TotalBanCount),
+			fmtTS(r.CreatedAt),
+			fmtTS(r.ExpiresAt),
+			fmtTS(r.UnblockedAt),
+			safeCell(r.Status),
+			safeCell(r.UnblockNote),
+		}); err != nil {
+			return err
+		}
+	}
+	cw.Flush()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return cw.Error()
 }

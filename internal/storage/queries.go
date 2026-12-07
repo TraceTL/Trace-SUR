@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"trace-panel/internal/enricher"
 	"trace-panel/internal/model"
 )
 
@@ -125,14 +126,16 @@ func buildSiteWhere(nodeID, siteID string) (string, []any) {
 		args = append(args, nodeID)
 	}
 	if siteID != "" && siteID != "all" {
-		clauses = append(clauses, "site_id = ?")
-		args = append(args, siteID)
+		clauses = append(clauses, siteHistoryPredicate)
+		args = append(args, siteID, siteID)
 	}
 	if len(clauses) == 0 {
 		return "1=1", nil
 	}
 	return strings.Join(clauses, " AND "), args
 }
+
+const siteHistoryPredicate = "(site_id = ? OR site_id IN (SELECT old_id FROM site_history_aliases WHERE site_id = ?))"
 
 func dayRangeStrings(startTS, endTS int64) (string, string) {
 	return time.Unix(startTS, 0).Format("20060102"), time.Unix(endTS, 0).Format("20060102")
@@ -153,12 +156,12 @@ func (e *Engine) ListSitesWithStats(nodeID string, startTS, endTS int64) ([]mode
 	bySite := make(map[string]aggRow)
 
 	rows, err := e.statsDB.Query(`
-		SELECT site_id, COALESCE(SUM(requests),0), COALESCE(SUM(pv),0), COALESCE(SUM(uv),0),
+		SELECT COALESCE(a.site_id, d.site_id) AS current_id, COALESCE(SUM(requests),0), COALESCE(SUM(pv),0), COALESCE(SUM(uv),0),
 		       COALESCE(SUM(bytes_sent),0), COALESCE(SUM(s4xx),0), COALESCE(SUM(s5xx),0),
 		       COALESCE(SUM(spider_count),0), COALESCE(SUM(latency_sum_ms),0)
-		FROM daily_stats
+		FROM daily_stats d LEFT JOIN site_history_aliases a ON a.old_id = d.site_id
 		WHERE day_str >= ? AND day_str <= ?
-		GROUP BY site_id`, startDay, endDay)
+		GROUP BY current_id`, startDay, endDay)
 	if err == nil {
 		for rows.Next() {
 			var sid string
@@ -172,9 +175,10 @@ func (e *Engine) ListSitesWithStats(nodeID string, startTS, endTS int64) ([]mode
 
 	// Exact distinct IP per site over date range
 	ipRows, err := e.statsDB.Query(`
-		SELECT site_id, COUNT(DISTINCT ip) FROM daily_ip_stats
+		SELECT COALESCE(a.site_id, d.site_id) AS current_id, COUNT(DISTINCT ip)
+		FROM daily_ip_stats d LEFT JOIN site_history_aliases a ON a.old_id = d.site_id
 		WHERE day_str >= ? AND day_str <= ?
-		GROUP BY site_id`, startDay, endDay)
+		GROUP BY current_id`, startDay, endDay)
 	if err == nil {
 		for ipRows.Next() {
 			var sid string
@@ -504,7 +508,13 @@ func (e *Engine) GetClientStats(nodeID, siteID string, startTS, endTS int64) map
 
 // ==================== IP & Geographic Analytics ====================
 
+const nonLocalIP = "trace_is_local_ip(ip) = 0 AND country NOT IN ('本地网络','内网','本机巡检') AND province != '内网IP'"
+
 func (e *Engine) GetGeoStats(nodeID, siteID string, startTS, endTS int64, dimension string, limit int) []model.GeoStat {
+	return e.GetGeoStatsWithLocal(nodeID, siteID, startTS, endTS, dimension, limit, false)
+}
+
+func (e *Engine) GetGeoStatsWithLocal(nodeID, siteID string, startTS, endTS int64, dimension string, limit int, showLocal bool) []model.GeoStat {
 	whereClause, baseArgs := buildSiteWhere(nodeID, siteID)
 	sDay, eDay := dayRangeStrings(startTS, endTS)
 
@@ -520,6 +530,9 @@ func (e *Engine) GetGeoStats(nodeID, siteID string, startTS, endTS int64, dimens
 	case "city":
 		col = "city"
 		extraWhere = " AND city != ''"
+	}
+	if !showLocal && e.GetSettings().GlobalFilter.IsHideLocalTraffic() {
+		extraWhere += " AND " + nonLocalIP
 	}
 	if limit <= 0 {
 		limit = 20
@@ -552,8 +565,17 @@ func (e *Engine) GetGeoStats(nodeID, siteID string, startTS, endTS int64, dimens
 }
 
 func (e *Engine) GetTopIPs(nodeID, siteID string, startTS, endTS int64, sortBy string, searchIP string, limit int) []model.IPStat {
+	return e.GetTopIPsFiltered(nodeID, siteID, startTS, endTS, model.IPQueryFilter{
+		SortBy:   sortBy,
+		SearchIP: searchIP,
+		Limit:    limit,
+	})
+}
+
+func (e *Engine) GetTopIPsFiltered(nodeID, siteID string, startTS, endTS int64, f model.IPQueryFilter) []model.IPStat {
 	whereClause, baseArgs := buildSiteWhere(nodeID, siteID)
 	sDay, eDay := dayRangeStrings(startTS, endTS)
+	limit := f.Limit
 	if limit <= 0 {
 		limit = e.GetSettings().GlobalFilter.TopRankingLimit
 		if limit <= 0 {
@@ -562,26 +584,54 @@ func (e *Engine) GetTopIPs(nodeID, siteID string, startTS, endTS int64, sortBy s
 	}
 
 	orderCol := "SUM(requests) DESC"
-	switch sortBy {
+	switch f.SortBy {
 	case "bytes":
 		orderCol = "SUM(bytes_sent) DESC"
 	case "errors":
 		orderCol = "SUM(error_count) DESC"
 	}
 
-	ipFilter := ""
+	hideLocal := !f.ShowLocal && e.GetSettings().GlobalFilter.IsHideLocalTraffic()
+
+	var extraConds []string
 	args := append([]any{}, baseArgs...)
 	args = append(args, sDay, eDay)
-	if searchIP != "" {
-		ipFilter = " AND ip LIKE ?"
-		args = append(args, "%"+searchIP+"%")
+	if strings.TrimSpace(f.SearchIP) != "" {
+		extraConds = append(extraConds, "ip LIKE ?")
+		args = append(args, "%"+strings.TrimSpace(f.SearchIP)+"%")
+	}
+	if loc := strings.TrimSpace(f.Location); loc != "" {
+		extraConds = append(extraConds, "(country LIKE ? OR province LIKE ? OR city LIKE ?)")
+		pat := "%" + loc + "%"
+		args = append(args, pat, pat, pat)
+	}
+	if isp := strings.TrimSpace(f.ISP); isp != "" {
+		extraConds = append(extraConds, "isp LIKE ?")
+		args = append(args, "%"+isp+"%")
+	}
+	switch strings.ToLower(strings.TrimSpace(f.Role)) {
+	case "spider":
+		extraConds = append(extraConds, "spider_name != ''")
+	case "human":
+		extraConds = append(extraConds, "spider_name = ''")
+	case "blocked":
+		extraConds = append(extraConds, "ip IN (SELECT ip FROM blocked_ips WHERE expires_at = 0 OR expires_at > ?)")
+		args = append(args, time.Now().Unix())
+	}
+	if hideLocal {
+		extraConds = append(extraConds, nonLocalIP)
+	}
+
+	extraSQL := ""
+	if len(extraConds) > 0 {
+		extraSQL = " AND " + strings.Join(extraConds, " AND ")
 	}
 	args = append(args, limit)
 
 	q := fmt.Sprintf(`SELECT ip, MAX(country), MAX(province), MAX(city), MAX(isp), MAX(spider_name),
 		SUM(requests), SUM(pv), SUM(bytes_sent), SUM(error_count), MAX(last_seen)
 		FROM daily_ip_stats WHERE %s AND day_str >= ? AND day_str <= ? %s
-		GROUP BY ip ORDER BY %s LIMIT ?`, whereClause, ipFilter, orderCol)
+		GROUP BY ip ORDER BY %s LIMIT ?`, whereClause, extraSQL, orderCol)
 
 	blockedSet := e.GetBlockedIPSet()
 	rows, err := e.statsDB.Query(q, args...)
@@ -592,12 +642,16 @@ func (e *Engine) GetTopIPs(nodeID, siteID string, startTS, endTS int64, sortBy s
 			var item model.IPStat
 			if rows.Scan(&item.IP, &item.Country, &item.Province, &item.City, &item.ISP, &item.SpiderName,
 				&item.Requests, &item.PV, &item.BytesSent, &item.ErrorCount, &item.LastSeen) == nil {
+				item.IsLocalSelf = enricher.IsLocalOrSelfTraffic(item.IP, "") || item.Country == "本地网络" || item.Province == "内网IP"
 				item.IsBlocked = blockedSet[item.IP]
 				total += item.Requests
 				list = append(list, item)
 			}
 		}
 		rows.Close()
+	}
+	if list == nil {
+		list = []model.IPStat{}
 	}
 	for i := range list {
 		if total > 0 {
@@ -610,6 +664,10 @@ func (e *Engine) GetTopIPs(nodeID, siteID string, startTS, endTS int64, sortBy s
 // ==================== URI Hotspot & Latency Diagnostics ====================
 
 func (e *Engine) GetTopURIs(nodeID, siteID string, startTS, endTS int64, sortBy string, search string, limit int) []model.URIStat {
+	return e.GetTopURIsFiltered(nodeID, siteID, startTS, endTS, sortBy, search, "all", limit)
+}
+
+func (e *Engine) GetTopURIsFiltered(nodeID, siteID string, startTS, endTS int64, sortBy, search, filterMode string, limit int) []model.URIStat {
 	whereClause, baseArgs := buildSiteWhere(nodeID, siteID)
 	sDay, eDay := dayRangeStrings(startTS, endTS)
 	if limit <= 0 {
@@ -621,6 +679,7 @@ func (e *Engine) GetTopURIs(nodeID, siteID string, startTS, endTS int64, sortBy 
 
 	orderCol := "SUM(requests) DESC"
 	extraCond := ""
+	havingClause := ""
 	switch sortBy {
 	case "bytes":
 		orderCol = "SUM(bytes_sent) DESC"
@@ -634,6 +693,13 @@ func (e *Engine) GetTopURIs(nodeID, siteID string, startTS, endTS int64, sortBy 
 		extraCond = " AND error_5xx > 0"
 	}
 
+	switch strings.ToLower(strings.TrimSpace(filterMode)) {
+	case "errors":
+		havingClause = " HAVING (SUM(error_4xx) + SUM(error_5xx)) > 0"
+	case "slow":
+		havingClause = " HAVING SUM(latency_sum_ms) > 200.0 * SUM(requests)"
+	}
+
 	args := append([]any{}, baseArgs...)
 	args = append(args, sDay, eDay)
 	if search != "" {
@@ -645,7 +711,7 @@ func (e *Engine) GetTopURIs(nodeID, siteID string, startTS, endTS int64, sortBy 
 	q := fmt.Sprintf(`SELECT uri, SUM(requests), SUM(pv), SUM(bytes_sent), SUM(error_4xx), SUM(error_5xx),
 		SUM(latency_sum_ms), MAX(max_latency_ms)
 		FROM daily_uri_stats WHERE %s AND day_str >= ? AND day_str <= ? %s
-		GROUP BY uri ORDER BY %s LIMIT ?`, whereClause, extraCond, orderCol)
+		GROUP BY uri %s ORDER BY %s LIMIT ?`, whereClause, extraCond, havingClause, orderCol)
 
 	rows, err := e.statsDB.Query(q, args...)
 	var out []model.URIStat
@@ -695,7 +761,7 @@ func (e *Engine) listShardDaysBetween(startTS, endTS int64) []string {
 	return days
 }
 
-func buildRawLogWhere(f model.LogQueryFilter) (string, []any) {
+func (e *Engine) buildRawLogWhere(f model.LogQueryFilter, hideLocal bool) (string, []any) {
 	var conds []string
 	var args []any
 
@@ -712,8 +778,18 @@ func buildRawLogWhere(f model.LogQueryFilter) (string, []any) {
 		args = append(args, f.NodeID)
 	}
 	if f.SiteID != "" && f.SiteID != "all" {
-		conds = append(conds, "site_id = ?")
-		args = append(args, f.SiteID)
+		ids := []any{f.SiteID}
+		if rows, err := e.statsDB.Query(`SELECT old_id FROM site_history_aliases WHERE site_id = ?`, f.SiteID); err == nil {
+			for rows.Next() {
+				var id string
+				if rows.Scan(&id) == nil {
+					ids = append(ids, id)
+				}
+			}
+			rows.Close()
+		}
+		conds = append(conds, "site_id IN (?"+strings.Repeat(",?", len(ids)-1)+")")
+		args = append(args, ids...)
 	}
 	if f.IP != "" {
 		if strings.Contains(f.IP, ".") && !strings.Contains(f.IP, "*") {
@@ -780,6 +856,14 @@ func buildRawLogWhere(f model.LogQueryFilter) (string, []any) {
 	if f.OnlyPostBody {
 		conds = append(conds, "has_post = 1")
 	}
+	if loc := strings.TrimSpace(f.Location); loc != "" {
+		pat := "%" + loc + "%"
+		conds = append(conds, "(country LIKE ? OR province LIKE ? OR city LIKE ? OR isp LIKE ?)")
+		args = append(args, pat, pat, pat, pat)
+	}
+	if hideLocal && !f.ShowLocal {
+		conds = append(conds, nonLocalIP, "ua NOT LIKE '%TraceHealthMonitor%'")
+	}
 
 	if len(conds) == 0 {
 		return "1=1", nil
@@ -813,7 +897,7 @@ func (e *Engine) QueryRawLogs(f model.LogQueryFilter) (items []model.LogEntry, t
 		}
 	}
 
-	whereSQL, baseArgs := buildRawLogWhere(f)
+	whereSQL, baseArgs := e.buildRawLogWhere(f, e.GetSettings().GlobalFilter.IsHideLocalTraffic())
 	skip := int64(f.Page-1) * int64(f.PageSize)
 	needed := int64(f.PageSize)
 
@@ -876,6 +960,7 @@ func (e *Engine) scanRawLogRow(rows *sql.Rows, siteNames map[string]string) mode
 	ent.SiteName = siteNames[ent.SiteID]
 	ent.HasPostBody = hasPost == 1
 	ent.IsPV = isPV == 1
+	ent.IsLocalSelf = enricher.IsLocalOrSelfTraffic(ent.RemoteIP, ent.UserAgent) || ent.Country == "本地网络" || ent.Province == "内网IP"
 	if len(postBlob) > 0 && e.zstdDec != nil {
 		if plain, err := e.zstdDec.DecodeAll(postBlob, nil); err == nil {
 			ent.PostBody = string(plain)
@@ -914,7 +999,7 @@ func (e *Engine) ExportLogsCSV(w io.Writer, f model.LogQueryFilter, maxRows int)
 		}
 	}
 
-	whereSQL, baseArgs := buildRawLogWhere(f)
+	whereSQL, baseArgs := e.buildRawLogWhere(f, e.GetSettings().GlobalFilter.IsHideLocalTraffic())
 	written := 0
 
 	for _, day := range days {
@@ -979,10 +1064,18 @@ func (e *Engine) ExportLogsCSV(w io.Writer, f model.LogQueryFilter, maxRows int)
 // ==================== Blocked IPs & Reports Storage ====================
 
 func (e *Engine) SaveBlockedIP(b model.BlockedIP) error {
-	_, err := e.statsDB.Exec(`INSERT INTO blocked_ips(ip, reason, site_id, backend, created_at, expires_at, created_by)
+	return saveBlockedIP(e.statsDB, b)
+}
+
+type sqlExecutor interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func saveBlockedIP(db sqlExecutor, b model.BlockedIP) error {
+	_, err := db.Exec(`INSERT INTO blocked_ips(ip, reason, site_id, backend, created_at, expires_at, created_by)
 		VALUES(?,?,?,?,?,?,?)
 		ON CONFLICT(ip) DO UPDATE SET reason=excluded.reason, site_id=excluded.site_id, backend=excluded.backend,
-		created_at=excluded.created_at, expires_at=excluded.expires_at`,
+		created_at=excluded.created_at, expires_at=excluded.expires_at, created_by=excluded.created_by`,
 		b.IP, b.Reason, b.SiteID, b.Backend, b.CreatedAt, b.ExpiresAt, b.CreatedBy)
 	return err
 }
@@ -990,6 +1083,16 @@ func (e *Engine) SaveBlockedIP(b model.BlockedIP) error {
 func (e *Engine) RemoveBlockedIP(ip string) error {
 	_, err := e.statsDB.Exec(`DELETE FROM blocked_ips WHERE ip = ?`, ip)
 	return err
+}
+
+func (e *Engine) FindBlockedIP(ip string) (model.BlockedIP, error) {
+	var b model.BlockedIP
+	err := e.statsDB.QueryRow(`SELECT ip, reason, site_id, backend, created_at, expires_at, created_by FROM blocked_ips WHERE ip = ?`, ip).
+		Scan(&b.IP, &b.Reason, &b.SiteID, &b.Backend, &b.CreatedAt, &b.ExpiresAt, &b.CreatedBy)
+	if err == sql.ErrNoRows {
+		err = nil
+	}
+	return b, err
 }
 
 func (e *Engine) ListBlockedIPs() ([]model.BlockedIP, error) {
@@ -1050,8 +1153,8 @@ func (e *Engine) ListReports(periodType, siteID string) ([]model.ReportRecord, e
 		args = append(args, periodType)
 	}
 	if siteID != "" && siteID != "all" {
-		conds = append(conds, "site_id = ?")
-		args = append(args, siteID)
+		conds = append(conds, siteHistoryPredicate)
+		args = append(args, siteID, siteID)
 	}
 	where := "1=1"
 	if len(conds) > 0 {
@@ -1110,9 +1213,9 @@ func (e *Engine) GetStorageMetrics() map[string]any {
 		return nil
 	})
 	return map[string]any{
-		"data_dir":        e.dataDir,
-		"panel_db_bytes":  dbBytes,
-		"shard_count":     shardCount,
+		"data_dir":         e.dataDir,
+		"panel_db_bytes":   dbBytes,
+		"shard_count":      shardCount,
 		"disk_total_bytes": totalDisk,
 		"disk_free_bytes":  freeDisk,
 	}

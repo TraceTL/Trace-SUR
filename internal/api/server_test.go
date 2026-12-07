@@ -416,11 +416,15 @@ func TestFullTracePanelEndToEnd(t *testing.T) {
 			store.Ingest(ent)
 		}
 	}
-	time.Sleep(1800 * time.Millisecond)
-
-	wRef := authedReq("GET", "/api/v1/referers?range=7d&site_id=all", "")
-	if wRef.Code != http.StatusOK || !strings.Contains(wRef.Body.String(), "steal-bandwidth.org") || !strings.Contains(wRef.Body.String(), `"is_hotlink_suspect":true`) {
-		t.Fatalf("expected referers endpoint to flag steal-bandwidth.org as hotlink suspect, got: %s", wRef.Body.String())
+	for deadline := time.Now().Add(6 * time.Second); ; {
+		wRef := authedReq("GET", "/api/v1/referers?range=7d&site_id=all&category=hotlink&search=steal-bandwidth.org", "")
+		if wRef.Code == http.StatusOK && strings.Contains(wRef.Body.String(), "steal-bandwidth.org") && strings.Contains(wRef.Body.String(), `"is_hotlink_suspect":true`) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected referers endpoint to flag steal-bandwidth.org as hotlink suspect: %s", wRef.Body.String())
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	wSpidersV22 := authedReq("GET", "/api/v1/spiders?range=7d&site_id=all", "")
 	if !strings.Contains(wSpidersV22.Body.String(), "198.51.100.188") {
@@ -643,12 +647,42 @@ func TestFullTracePanelEndToEnd(t *testing.T) {
 			NucleiCVEs   int `json:"nuclei_cves"`
 			CRSDictCount int `json:"crs_dict_count"`
 		} `json:"status"`
+		Warning string `json:"warning"`
 	}
-	_ = json.Unmarshal(wSync.Body.Bytes(), &syncResp)
-	t.Logf("Live upstream sync result: nuclei_cves=%d, crs_dict_count=%d", syncResp.Status.NucleiCVEs, syncResp.Status.CRSDictCount)
-	if syncResp.Status.NucleiCVEs < 1000 || syncResp.Status.CRSDictCount < 500 {
+	if err := json.Unmarshal(wSync.Body.Bytes(), &syncResp); err != nil {
+		t.Fatal(err)
+	}
+	if syncResp.Warning != "" && os.Getenv("TRACE_TEST_REQUIRE_CLOUD") != "1" {
+		if syncResp.Status.NucleiCVEs == 0 || syncResp.Status.CRSDictCount == 0 {
+			t.Fatalf("离线规则库未加载: %s", wSync.Body.String())
+		}
+		t.Log("云端规则不可达，已验证离线规则库")
+	} else if syncResp.Status.NucleiCVEs < 1000 || syncResp.Status.CRSDictCount < 500 {
 		t.Fatalf("expected live sync to fetch >1000 Nuclei CVEs and >500 OWASP CRS entries, got nuclei=%d crs=%d (body=%s)",
 			syncResp.Status.NucleiCVEs, syncResp.Status.CRSDictCount, wSync.Body.String())
+	}
+
+	// 2.5.0: check the authenticated settings and ban history workflow using a documentation IP.
+	wToggleUptime := authedReq("POST", "/api/v1/security/uptime/toggle", `{"enable_uptime_check":false}`)
+	if wToggleUptime.Code != http.StatusOK || store.GetSettings().Security.EnableUptimeCheck {
+		t.Fatalf("failed to disable scheduled uptime checks: %d %s", wToggleUptime.Code, wToggleUptime.Body.String())
+	}
+	const historyIP = "192.0.2.53"
+	wBan := authedReq("POST", "/api/v1/firewall/blocks", `{"ip":"`+historyIP+`","reason":"history regression","duration_sec":900}`)
+	if wBan.Code != http.StatusOK {
+		t.Fatalf("failed to save test ban: %d %s", wBan.Code, wBan.Body.String())
+	}
+	wHistory := authedReq("GET", "/api/v1/firewall/history?status=active&source_type=manual&search="+historyIP, "")
+	if wHistory.Code != http.StatusOK || !strings.Contains(wHistory.Body.String(), historyIP) {
+		t.Fatalf("active test ban missing: %d %s", wHistory.Code, wHistory.Body.String())
+	}
+	wWhitelist := authedReq("POST", "/api/v1/firewall/history/to-whitelist", `{"ip":"`+historyIP+`"}`)
+	if wWhitelist.Code != http.StatusOK || !store.IsIPWhitelisted(historyIP) || store.GetBlockedIPSet()[historyIP] {
+		t.Fatalf("whitelist transfer failed: %d %s", wWhitelist.Code, wWhitelist.Body.String())
+	}
+	wExport := authedReq("GET", "/api/v1/firewall/history/export.csv?status=whitelist_unblock&search="+historyIP, "")
+	if wExport.Code != http.StatusOK || !strings.Contains(wExport.Body.String(), historyIP) {
+		t.Fatalf("closed test ban missing from CSV: %d %s", wExport.Code, wExport.Body.String())
 	}
 
 	// (d) Verify v2.3.2 async update progress endpoint
@@ -731,7 +765,7 @@ func TestFullTracePanelEndToEnd(t *testing.T) {
 
 	// (d) Config Backup Export & Import Restore round-trip
 	wBackup := authedReq("GET", "/api/v1/settings/backup", "")
-	if wBackup.Code != http.StatusOK || !strings.Contains(wBackup.Body.String(), `"version": "2.4.0"`) {
+	if wBackup.Code != http.StatusOK || !strings.Contains(wBackup.Body.String(), `"version": "`+PanelVersion+`"`) {
 		t.Fatalf("GET /api/v1/settings/backup failed (%d): %s", wBackup.Code, wBackup.Body.String())
 	}
 	if strings.Contains(wBackup.Body.String(), store.GetSettings().JWTSecret) {

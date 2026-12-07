@@ -25,11 +25,18 @@ foreach ($Arch in @("amd64", "arm64")) {
     $env:GOOS = "linux"
     $env:GOARCH = $Arch
     & $GoBin build -trimpath -ldflags="-s -w" -o "$Stage\trace" ./cmd/trace
+    if ($LASTEXITCODE -ne 0) { throw "Go build failed for $Arch" }
     Copy-Item "$Root\scripts\install.sh" "$Stage\install.sh"
+    Copy-Item "$Root\scripts\uninstall.sh" "$Stage\uninstall.sh"
     tar.exe -czf "$Root\dist\trace-linux-$Arch.tar.gz" -C "$Root\dist" "trace-linux-$Arch"
+    if ($LASTEXITCODE -ne 0) { throw "Packaging failed for $Arch" }
     Remove-Item -Recurse -Force $Stage
     Write-Host "    已生成离线安装包: dist\trace-linux-$Arch.tar.gz" -ForegroundColor Green
 }
+
+Get-ChildItem -LiteralPath "$Root\dist" -Filter 'trace-linux-*.tar.gz' | Sort-Object Name | ForEach-Object {
+    "{0}  {1}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
+} | Set-Content -LiteralPath "$Root\dist\SHA256SUMS" -Encoding ascii
 
 $env:GOOS = ""
 $env:GOARCH = ""

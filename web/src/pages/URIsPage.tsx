@@ -13,9 +13,11 @@ export const URIsPage: React.FC<{
   const [items, setItems] = useState<any[]>([]);
   const [sortBy, setSortBy] = useState<'requests' | 'bytes' | 'latency'>('requests');
   const [search, setSearch] = useState('');
+  const [keyword, setKeyword] = useState('');
+  const [filter, setFilter] = useState('all');
 
   const load = () => {
-    const q = `${buildTimeQuery(timeRange)}&site_id=${encodeURIComponent(siteId)}&sort=${sortBy}&search=${encodeURIComponent(search)}`;
+    const q = `${buildTimeQuery(timeRange)}&site_id=${encodeURIComponent(siteId)}&sort=${sortBy}&search=${encodeURIComponent(keyword)}&filter=${filter}`;
     apiFetch<{ items: any[] }>(`/api/v1/uris?${q}`)
       .then((res) => setItems(res.items || []))
       .catch((e) => notify(e.message, true));
@@ -23,12 +25,12 @@ export const URIsPage: React.FC<{
 
   useEffect(() => {
     load();
-  }, [siteId, timeRange, sortBy, refreshTick]);
+  }, [siteId, timeRange, sortBy, refreshTick, filter, keyword]);
 
   return (
     <div className="g-card overflow-hidden">
       <div className="p-4 border-b border-gdivider flex flex-wrap items-center justify-between gap-3">
-        <SlidingTabs
+        <SlidingTabs<typeof sortBy>
           layoutId="uris-sort-tabs"
           value={sortBy}
           onChange={setSortBy}
@@ -66,11 +68,17 @@ export const URIsPage: React.FC<{
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            load();
+            setKeyword(search.trim());
           }}
-          className="flex items-center gap-2"
+          className="flex flex-wrap items-end gap-2 text-xs"
         >
+          <label>请求类型<select className="g-input !py-1.5" value={filter} onChange={(e) => setFilter(e.target.value)}>
+            <option value="all">全部请求</option>
+            <option value="errors">含 4xx / 5xx</option>
+            <option value="slow">平均耗时超过 200 ms</option>
+          </select></label>
           <input
+            aria-label="URL 路径关键词"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="过滤 URL 路径关键词..."

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import type { EChartsOption } from 'echarts';
 import { motion } from 'framer-motion';
 import {
   Sparkles,
@@ -101,7 +102,7 @@ export const OverviewPage: React.FC<{
     avg_latency_ms: { label: '平均响应耗时 (ms)' },
   };
 
-  const trendOption = useMemo(() => {
+  const trendOption = useMemo<EChartsOption>(() => {
     const trend = data?.trend || [];
     const prevTrend = data?.prev_trend || [];
     const xLabels = trend.map((p: any) => p.time_bucket);
@@ -198,7 +199,7 @@ export const OverviewPage: React.FC<{
     };
   }, [data, metric, comparePrev]);
 
-  const statusOption = useMemo(() => {
+  const statusOption = useMemo<EChartsOption>(() => {
     const sb = data?.status_breakdown || {};
     const items = [
       { name: '2xx 正常', value: sb['2xx'] || 0, itemStyle: { color: '#34A853' } },

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag version (e.g. v2.4.0)'
+        description: 'Release tag version (e.g. v2.5.0)'
         required: true
-        default: 'v2.4.0'
+        default: 'v2.5.0'
 
 permissions:
   contents: write
@@ -43,7 +43,8 @@ jobs:
       - name: Build Google-Style Trace Frontend
         working-directory: web
         run: |
-          npm install
+          npm ci
+          npx --no-install tsc --noEmit
           npm run build
 
       - name: Cross-Compile Static Linux Binaries (amd64 & arm64)
@@ -53,8 +54,8 @@ jobs:
             PKG_DIR="release_out/trace-linux-${ARCH}"
             mkdir -p "${PKG_DIR}"
             CGO_ENABLED=0 GOOS=linux GOARCH=${ARCH} go build -trimpath -ldflags="-s -w" -o "${PKG_DIR}/trace" ./cmd/trace
-            cp scripts/install.sh "${PKG_DIR}/install.sh"
-            chmod +x "${PKG_DIR}/trace" "${PKG_DIR}/install.sh"
+            cp scripts/install.sh scripts/uninstall.sh "${PKG_DIR}/"
+            chmod +x "${PKG_DIR}/trace" "${PKG_DIR}/install.sh" "${PKG_DIR}/uninstall.sh"
             tar -czf "release_out/trace-linux-${ARCH}.tar.gz" -C release_out "trace-linux-${ARCH}"
           done
           cd release_out && sha256sum trace-linux-*.tar.gz > SHA256SUMS
@@ -71,3 +72,4 @@ jobs:
             release_out/trace-linux-arm64.tar.gz
             release_out/SHA256SUMS
             scripts/install.sh
+            scripts/uninstall.sh

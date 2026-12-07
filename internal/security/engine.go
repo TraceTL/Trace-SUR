@@ -3,6 +3,7 @@ package security
 import (
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/corazawaf/libinjection-go"
 
+	"trace-panel/internal/baota"
 	"trace-panel/internal/enricher"
 	"trace-panel/internal/firewall"
 	"trace-panel/internal/model"
@@ -101,26 +103,26 @@ var scannerRules = []struct {
 // Verified official search engine crawler prefixes (exempted from CC token-bucket throttling)
 var verifiedSpiderCIDRs = []string{
 	"220.181.108.0/24", "111.206.198.0/24", "111.206.221.0/24", "180.76.15.0/24", // Baidu
-	"66.249.64.0/19", "66.249.80.0/20",                                            // Googlebot
-	"157.55.39.0/24", "40.77.167.0/24", "207.46.13.0/24",                          // Bingbot
-	"111.225.148.0/22",                                                            // Bytespider
+	"66.249.64.0/19", "66.249.80.0/20", // Googlebot
+	"157.55.39.0/24", "40.77.167.0/24", "207.46.13.0/24", // Bingbot
+	"111.225.148.0/22", // Bytespider
 }
 
 // CrowdSec-inspired per-IP token bucket + behavioral window tracker
 type ipBehaviorBucket struct {
-	tokens        float64
-	lastRefillMs  int64
-	winID         int64
-	winReqs       int
-	winErrors     int
-	lastPath      string
-	samePathReqs  int
-	alertedWinID  int64
-	wafWinID      int64
-	wafHighHits   int
-	cveProbeHits  int
-	riskWinID     int64
-	riskScore     int
+	tokens       float64
+	lastRefillMs int64
+	winID        int64
+	winReqs      int
+	winErrors    int
+	lastPath     string
+	samePathReqs int
+	alertedWinID int64
+	wafWinID     int64
+	wafHighHits  int
+	cveProbeHits int
+	riskWinID    int64
+	riskScore    int
 }
 
 type compiledCustomRule struct {
@@ -133,6 +135,14 @@ type customRuleCounter struct {
 	count int
 }
 
+type bruteWindow struct {
+	winID       int64
+	authHits    int
+	authAlerted bool
+	scanPaths   map[string]struct{}
+	scanAlerted bool
+}
+
 // Engine coordinates Whitelist Pre-filtering, Custom Defense Rules, CrowdSec Token-Bucket CC Detection,
 // OWASP CRS Anomaly Scoring WAF, L3/L4 DDoS telemetry, SSH brute-force guard, and SSL inspection.
 type Engine struct {
@@ -141,18 +151,19 @@ type Engine struct {
 	locator *enricher.IPLocator
 	webhook *notify.Dispatcher
 
-	ruleMu       sync.RWMutex
-	wlNets       []*net.IPNet
-	wlExactIPs   map[string]bool
-	wlURIs       []string
-	customRules  []compiledCustomRule
-	spiderNets   []*net.IPNet
+	ruleMu      sync.RWMutex
+	wlNets      []*net.IPNet
+	wlExactIPs  map[string]bool
+	wlURIs      []string
+	customRules []compiledCustomRule
+	spiderNets  []*net.IPNet
 
-	rateMu      sync.Mutex
-	buckets     map[string]*ipBehaviorBucket
-	ruleHits    map[string]*customRuleCounter
-	err5xxTs    int64
-	err5xxCt    int
+	rateMu       sync.Mutex
+	buckets      map[string]*ipBehaviorBucket
+	ruleHits     map[string]*customRuleCounter
+	bruteTracker map[string]*bruteWindow
+	err5xxTs     int64
+	err5xxCt     int
 
 	directCDNHits atomic.Int64
 
@@ -195,14 +206,15 @@ type Engine struct {
 
 func NewEngine(store *storage.Engine, fw *firewall.Manager, locator *enricher.IPLocator, webhook *notify.Dispatcher) *Engine {
 	eng := &Engine{
-		store:      store,
-		fw:         fw,
-		locator:    locator,
-		webhook:    webhook,
-		wlExactIPs: make(map[string]bool),
-		buckets:    make(map[string]*ipBehaviorBucket),
-		ruleHits:   make(map[string]*customRuleCounter),
-		stopCh:     make(chan struct{}),
+		store:        store,
+		fw:           fw,
+		locator:      locator,
+		webhook:      webhook,
+		wlExactIPs:   make(map[string]bool),
+		buckets:      make(map[string]*ipBehaviorBucket),
+		ruleHits:     make(map[string]*customRuleCounter),
+		bruteTracker: make(map[string]*bruteWindow),
+		stopCh:       make(chan struct{}),
 	}
 	eng.sshLogSource.Store("detecting")
 	for _, raw := range verifiedSpiderCIDRs {
@@ -248,6 +260,9 @@ func (e *Engine) IsUnderAttackMode() (bool, string) {
 func (e *Engine) ensureLinuxSynCookies() {
 	if runtime.GOOS != "linux" || e.synCookieApplied.Load() {
 		return
+	}
+	if prevRaw, err := os.ReadFile("/proc/sys/net/ipv4/tcp_syncookies"); err == nil && e.store != nil {
+		baota.RecordPrevSynCookies(e.store.DataDir(), strings.TrimSpace(string(prevRaw)))
 	}
 	if err := exec.Command("sysctl", "-w", "net.ipv4.tcp_syncookies=1").Run(); err == nil {
 		e.synCookieApplied.Store(true)
@@ -471,6 +486,11 @@ func (e *Engine) InspectEntry(ent *model.LogEntry) {
 		e.inspectCrowdSecCC(ent, settings)
 	}
 
+	// Stage 2.5: Slow Login Credential Stuffing & 404/403 Directory Scan Detector
+	if sec.IsLoginBruteDetectEnabled() && !isTrueSpider {
+		e.inspectBruteAndDirScan(ent, settings)
+	}
+
 	// Stage 3: OWASP CRS Anomaly Scoring + CMS Exclusion Engine
 	if sec.EnableWAFDetect {
 		e.inspectOWASPAnomalyWAF(ent, settings)
@@ -552,7 +572,7 @@ func (e *Engine) evaluateCustomRules(ent *model.LogEntry, settings model.PanelSe
 			if dur < 0 {
 				dur = settings.Security.AutoBanDurationSec
 			}
-			if _, err := e.fw.BlockIP(ent.RemoteIP, "自定义规则封禁: "+r.Name, ent.SiteID, "", dur); err == nil {
+			if _, err := e.fw.BlockIPWithMeta(ent.RemoteIP, "自定义规则封禁: "+r.Name, ent.SiteID, "", dur, "custom_rule", 0); err == nil {
 				banned = true
 			}
 		}
@@ -614,7 +634,7 @@ var phpDeserialRe = regexp.MustCompile(`(?i)\bo:[0-9]{1,3}:"[a-z0-9_\\]{2,64}"`)
 
 // accumulateRiskAndMaybeBan tracks a 10-minute rolling threat score per IP and enforces 4-stage tiered auto-bans
 // (15m -> 2h -> 24h -> 7d, never permanent unless manually blocked by admin).
-func (e *Engine) accumulateRiskAndMaybeBan(ent *model.LogEntry, settings model.PanelSettings, addScore int, label string) (bool, int, string) {
+func (e *Engine) accumulateRiskAndMaybeBan(ent *model.LogEntry, settings model.PanelSettings, addScore int, label, sourceType string) (bool, int, string) {
 	sec := settings.Security
 	if addScore <= 0 {
 		return false, 0, ""
@@ -656,14 +676,19 @@ func (e *Engine) accumulateRiskAndMaybeBan(ent *model.LogEntry, settings model.P
 	if dur <= 0 {
 		dur = 900
 	}
+	strike := 0
 	strikeNote := ""
 	if sec.EnableTieredAutoBan {
-		strike, tieredDur := e.store.NextAutoBanStrike(ent.RemoteIP)
+		var tieredDur int64
+		strike, tieredDur = e.store.NextAutoBanStrike(ent.RemoteIP)
 		dur = tieredDur
 		strikeNote = fmt.Sprintf(" (第%d次阶梯封禁 %s)", strike, formatDurationLabel(dur))
 	}
+	if sourceType == "" {
+		sourceType = "score_auto"
+	}
 	reason := fmt.Sprintf("威胁评分达标自动封禁: %s (10分钟累计 %d/%d 分)%s", label, curRisk, thr, strikeNote)
-	if _, err := e.fw.BlockIP(ent.RemoteIP, reason, ent.SiteID, "", dur); err != nil {
+	if _, err := e.fw.BlockIPWithMeta(ent.RemoteIP, reason, ent.SiteID, "", dur, sourceType, strike); err != nil {
 		return false, curRisk, ""
 	}
 
@@ -762,7 +787,7 @@ func (e *Engine) inspectCrowdSecCC(ent *model.LogEntry, settings model.PanelSett
 			if banThr <= 0 {
 				banThr = 10
 			}
-			autoBanned, _, strikeNote := e.accumulateRiskAndMaybeBan(ent, settings, maxIntVal(10, banThr), fmt.Sprintf("CC 洪泛 (%ds内 %d 请求)", winSec, winReqs))
+			autoBanned, _, strikeNote := e.accumulateRiskAndMaybeBan(ent, settings, maxIntVal(10, banThr), fmt.Sprintf("CC 洪泛 (%ds内 %d 请求)", winSec, winReqs), "cc_flood")
 			qps := float64(winReqs) / float64(winSec)
 			reason := fmt.Sprintf("令牌桶耗尽(容量%d) · %ds内 %d 次动态请求(%.1f QPS) · 单接口集中度 %.0f%% · 异常状态率 %.0f%%%s",
 				burst, winSec, winReqs, qps, sameRatio*100, errRatio*100, strikeNote)
@@ -1189,7 +1214,7 @@ func (e *Engine) inspectOWASPAnomalyWAF(ent *model.LogEntry, settings model.Pane
 		topSev = "critical"
 	}
 
-	autoBanned, rollingRisk, strikeNote := e.accumulateRiskAndMaybeBan(ent, settings, totalScore, topLabel)
+	autoBanned, rollingRisk, strikeNote := e.accumulateRiskAndMaybeBan(ent, settings, totalScore, topLabel, "score_auto")
 	scoreSummary := fmt.Sprintf("本次 %d 分 (10分钟累计 %d 分): %s%s", totalScore, rollingRisk, strings.Join(breakdowns, " + "), strikeNote)
 
 	_ = e.store.RecordSecurityEvent(model.SecurityEvent{
@@ -1394,7 +1419,7 @@ func (e *Engine) evaluateGeoAccessControl(ent *model.LogEntry, settings model.Pa
 	if banThr <= 0 {
 		banThr = 10
 	}
-	banned, _, _ := e.accumulateRiskAndMaybeBan(ent, settings, banThr, reasonDetail)
+	banned, _, _ := e.accumulateRiskAndMaybeBan(ent, settings, banThr, reasonDetail, "geo_block")
 
 	_ = e.store.RecordSecurityEvent(model.SecurityEvent{
 		Timestamp:      ent.Timestamp,
@@ -1427,7 +1452,7 @@ func (e *Engine) handleSpoofedSpider(ent *model.LogEntry, settings model.PanelSe
 	sec := settings.Security
 	banned := false
 	if sec.AutoBlockFakeSpider {
-		banned, _, _ = e.accumulateRiskAndMaybeBan(ent, settings, 5, "冒充搜索引擎假蜘蛛: "+ent.SpiderLabel)
+		banned, _, _ = e.accumulateRiskAndMaybeBan(ent, settings, 5, "冒充搜索引擎假蜘蛛: "+ent.SpiderLabel, "score_auto")
 	}
 	if sec.AutoBlockFakeSpider {
 		_ = e.store.RecordSecurityEvent(model.SecurityEvent{
@@ -1452,6 +1477,142 @@ func (e *Engine) handleSpoofedSpider(ent *model.LogEntry, settings model.PanelSe
 			PayloadSnippet: "Fake UA: " + truncateStr(ent.UserAgent, 140),
 			AutoBanned:     banned,
 			HitCount:       1,
+		})
+	}
+}
+
+func isAuthEndpoint(path string) bool {
+	p := strings.ToLower(strings.TrimSpace(path))
+	if p == "" {
+		return false
+	}
+	authTokens := []string{
+		"/wp-login.php", "/xmlrpc.php", "/admin/login", "/user/login",
+		"/api/login", "/api/auth", "/oauth/token", "/login", "/signin",
+	}
+	for _, tok := range authTokens {
+		if p == tok || strings.HasPrefix(p, tok+"/") || strings.HasSuffix(p, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStaticScanIgnored(path string) bool {
+	p := strings.ToLower(path)
+	for _, ext := range []string{".css", ".js", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".map"} {
+		if strings.HasSuffix(p, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// inspectBruteAndDirScan counts authentication failures and throttled authentication requests
+// and automated 404/403 directory enumeration (>= 25 distinct non-static paths in 60s).
+func (e *Engine) inspectBruteAndDirScan(ent *model.LogEntry, settings model.PanelSettings) {
+	isAuthHit := isAuthEndpoint(ent.Path) && (ent.Status == 401 || ent.Status == 403 || ent.Status == 429)
+	isScanHit := (ent.Status == 404 || ent.Status == 403) && !isStaticScanIgnored(ent.Path)
+	if !isAuthHit && !isScanHit {
+		return
+	}
+
+	winID := time.Now().Unix() / 60
+	var authTrigger, scanTrigger bool
+	var authCount, scanDistinct int
+
+	e.rateMu.Lock()
+	if len(e.bruteTracker) > 50000 {
+		e.bruteTracker = make(map[string]*bruteWindow)
+	}
+	bw := e.bruteTracker[ent.RemoteIP]
+	if bw == nil || bw.winID != winID {
+		bw = &bruteWindow{
+			winID:     winID,
+			scanPaths: make(map[string]struct{}),
+		}
+		e.bruteTracker[ent.RemoteIP] = bw
+	}
+	if isAuthHit {
+		bw.authHits++
+		if bw.authHits >= 12 && !bw.authAlerted {
+			bw.authAlerted = true
+			authTrigger = true
+			authCount = bw.authHits
+		}
+	}
+	if isScanHit {
+		if len(bw.scanPaths) < 100 {
+			bw.scanPaths[strings.ToLower(ent.Path)] = struct{}{}
+		}
+		if len(bw.scanPaths) >= 25 && !bw.scanAlerted {
+			bw.scanAlerted = true
+			scanTrigger = true
+			scanDistinct = len(bw.scanPaths)
+		}
+	}
+	e.rateMu.Unlock()
+
+	banThr := settings.Security.BanScoreThreshold
+	if banThr <= 0 {
+		banThr = 10
+	}
+
+	if authTrigger {
+		autoBanned, _, strikeNote := e.accumulateRiskAndMaybeBan(ent, settings, maxIntVal(10, banThr),
+			fmt.Sprintf("慢速登录撞库爆破 (60s内 %d 次认证尝试)", authCount), "brute_scan")
+		detail := fmt.Sprintf("60秒内针对登录/认证接口 `%s` 发起 %d 次撞库尝试%s", ent.Path, authCount, strikeNote)
+		_ = e.store.RecordSecurityEvent(model.SecurityEvent{
+			Timestamp:      ent.Timestamp,
+			NodeID:         ent.NodeID,
+			SiteID:         ent.SiteID,
+			SiteName:       ent.Host,
+			Category:       "brute_scan",
+			Severity:       "high",
+			AttackLabel:    "网站登录接口撞库爆破",
+			RuleID:         "BEHAV-AUTH-BRUTE",
+			AnomalyScore:   maxIntVal(10, banThr),
+			ScoreBreakdown: detail,
+			SourceIP:       ent.RemoteIP,
+			Country:        ent.Country,
+			Province:       ent.Province,
+			City:           ent.City,
+			ISP:            ent.ISP,
+			Method:         ent.Method,
+			TargetURI:      ent.URI,
+			UserAgent:      ent.UserAgent,
+			PayloadSnippet: detail,
+			AutoBanned:     autoBanned,
+			HitCount:       int64(authCount),
+		})
+	}
+
+	if scanTrigger {
+		autoBanned, _, strikeNote := e.accumulateRiskAndMaybeBan(ent, settings, maxIntVal(10, banThr),
+			fmt.Sprintf("高频 404/403 目录扫描 (60s内 %d 个不同路径)", scanDistinct), "brute_scan")
+		detail := fmt.Sprintf("60秒内连续触发 %d 个不同不存在/受限路径的 404/403 探测 (最新: `%s`)%s", scanDistinct, ent.Path, strikeNote)
+		_ = e.store.RecordSecurityEvent(model.SecurityEvent{
+			Timestamp:      ent.Timestamp,
+			NodeID:         ent.NodeID,
+			SiteID:         ent.SiteID,
+			SiteName:       ent.Host,
+			Category:       "brute_scan",
+			Severity:       "high",
+			AttackLabel:    "自动化 404/403 目录路径爆破扫描",
+			RuleID:         "BEHAV-DIR-SCAN",
+			AnomalyScore:   maxIntVal(10, banThr),
+			ScoreBreakdown: detail,
+			SourceIP:       ent.RemoteIP,
+			Country:        ent.Country,
+			Province:       ent.Province,
+			City:           ent.City,
+			ISP:            ent.ISP,
+			Method:         ent.Method,
+			TargetURI:      ent.URI,
+			UserAgent:      ent.UserAgent,
+			PayloadSnippet: detail,
+			AutoBanned:     autoBanned,
+			HitCount:       int64(scanDistinct),
 		})
 	}
 }

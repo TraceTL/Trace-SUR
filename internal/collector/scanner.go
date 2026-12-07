@@ -38,8 +38,52 @@ func ScanNginxSites(extraDirs ...string) []model.Site {
 	dirs = append(dirs, extraDirs...)
 
 	visitedFiles := make(map[string]bool)
-	seenSites := make(map[string]bool)
+	mergedIdx := make(map[string]int)
 	var discovered []model.Site
+
+	mergeIntoDiscovered := func(s model.Site) {
+		nameKey := "name:" + strings.ToLower(s.Name)
+		logKey := "log:" + s.AccessLogPath
+		idx, ok := mergedIdx[nameKey]
+		if !ok && s.AccessLogPath != "" {
+			idx, ok = mergedIdx[logKey]
+		}
+		if !ok {
+			idx = len(discovered)
+			discovered = append(discovered, s)
+			mergedIdx[nameKey] = idx
+			if s.AccessLogPath != "" {
+				mergedIdx[logKey] = idx
+			}
+			return
+		}
+		// Merge 80 & 443 VirtualHost/server blocks for the same site into one clean entry
+		cur := &discovered[idx]
+		cur.SSL = cur.SSL || s.SSL
+		if cur.RootDir == "" && s.RootDir != "" {
+			cur.RootDir = s.RootDir
+		}
+		if cur.ErrorLogPath == "" && s.ErrorLogPath != "" {
+			cur.ErrorLogPath = s.ErrorLogPath
+		}
+		seenD := make(map[string]bool)
+		for _, d := range cur.Domains {
+			seenD[strings.ToLower(d)] = true
+		}
+		for _, d := range s.Domains {
+			if !seenD[strings.ToLower(d)] {
+				cur.Domains = append(cur.Domains, d)
+				seenD[strings.ToLower(d)] = true
+			}
+		}
+		if s.ListenPorts != "" && !strings.Contains(cur.ListenPorts, s.ListenPorts) {
+			if cur.ListenPorts == "" {
+				cur.ListenPorts = s.ListenPorts
+			} else {
+				cur.ListenPorts += ", " + s.ListenPorts
+			}
+		}
+	}
 
 	for _, dir := range dirs {
 		info, err := os.Stat(dir)
@@ -70,17 +114,49 @@ func ScanNginxSites(extraDirs ...string) []model.Site {
 					}
 				}
 				for _, s := range sites {
-					key := s.Name + "|" + s.AccessLogPath
-					if !seenSites[key] {
-						seenSites[key] = true
-						discovered = append(discovered, s)
-					}
+					mergeIntoDiscovered(s)
 				}
 			}
 			return nil
 		})
 	}
 	return discovered
+}
+
+// stripBaotaSSLPrefix removes Baota Apache's synthetic "SSL." placeholder prefix (e.g. "SSL.example.com" -> "example.com").
+func stripBaotaSSLPrefix(raw string) (string, bool) {
+	d := strings.TrimSpace(raw)
+	if strings.HasPrefix(d, "SSL.") && strings.Contains(d[4:], ".") {
+		return d[4:], true
+	}
+	return d, false
+}
+
+func normalizeDiscoveredDomains(rawList []string, stripPlaceholder bool) (clean []string, hadSSLPlaceholder bool) {
+	seen := make(map[string]bool)
+	var realFirst []string
+	var strippedFallback []string
+	for _, raw := range rawList {
+		d := strings.TrimSpace(raw)
+		dl := strings.ToLower(d)
+		if d == "" || d == "_" || dl == "localhost" || dl == "phpmyadmin" || dl == "default" || d == "127.0.0.1" || strings.HasPrefix(d, "0.") {
+			continue
+		}
+		if stripped, wasSSL := stripBaotaSSLPrefix(d); stripPlaceholder && wasSSL {
+			hadSSLPlaceholder = true
+			strippedFallback = append(strippedFallback, stripped)
+		} else {
+			realFirst = append(realFirst, d)
+		}
+	}
+	for _, d := range append(realFirst, strippedFallback...) {
+		dl := strings.ToLower(d)
+		if !seen[dl] {
+			seen[dl] = true
+			clean = append(clean, d)
+		}
+	}
+	return clean, hadSSLPlaceholder
 }
 
 func parseConfFile(confPath, rootDir string, visited map[string]bool) []model.Site {
@@ -126,14 +202,7 @@ func parseConfFile(confPath, rootDir string, visited map[string]bool) []model.Si
 			resetServer()
 			return
 		}
-		var cleanDomains []string
-		for _, d := range serverNames {
-			d = strings.TrimSpace(d)
-			dl := strings.ToLower(d)
-			if d != "" && d != "_" && dl != "localhost" && dl != "phpmyadmin" && dl != "default" && d != "127.0.0.1" && !strings.HasPrefix(d, "0.") {
-				cleanDomains = append(cleanDomains, d)
-			}
-		}
+		cleanDomains, _ := normalizeDiscoveredDomains(serverNames, false)
 		if len(cleanDomains) == 0 {
 			resetServer()
 			return
@@ -351,13 +420,9 @@ func parseApacheConfFile(confPath, rootDir string, visited map[string]bool) []mo
 			resetVhost()
 			return
 		}
-		var cleanDomains []string
-		for _, d := range serverNames {
-			d = strings.TrimSpace(d)
-			dl := strings.ToLower(d)
-			if d != "" && d != "_" && dl != "localhost" && dl != "phpmyadmin" && dl != "default" && d != "127.0.0.1" && !strings.HasPrefix(d, "0.") {
-				cleanDomains = append(cleanDomains, d)
-			}
+		cleanDomains, hadSSLPlaceholder := normalizeDiscoveredDomains(serverNames, hasSSL)
+		if hadSSLPlaceholder {
+			hasSSL = true
 		}
 		if len(cleanDomains) == 0 {
 			resetVhost()
@@ -424,11 +489,8 @@ func parseApacheConfFile(confPath, rootDir string, visited map[string]bool) []mo
 	}
 
 	for _, rawLine := range lines {
-		if hashIdx := strings.IndexByte(rawLine, '#'); hashIdx >= 0 {
-			rawLine = rawLine[:hashIdx]
-		}
 		line := strings.TrimSpace(rawLine)
-		if line == "" {
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		low := strings.ToLower(line)
