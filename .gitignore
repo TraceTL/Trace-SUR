@@ -4,7 +4,7 @@
 /trace.exe
 /trace
 web/node_modules/
-assets/dist/
+assets/dist/*
 !assets/dist/.gitkeep
 *.log
 *.db
